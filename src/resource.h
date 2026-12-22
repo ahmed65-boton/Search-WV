@@ -1,0 +1,2 @@
+#define IDI_SEARCHWV 101
+#define IDR_SEARCHWV_LOGO 102

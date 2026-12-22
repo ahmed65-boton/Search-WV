@@ -1,0 +1,1658 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <wrl.h>
+#include <gdiplus.h>
+#include <WebView2.h>
+
+// SWV_SCROLL_V2
+extern "C" DWORD swv_mode_flags(void);
+#include <WebView2EnvironmentOptions.h>
+#include <cwchar>
+#include <utility>
+#include "login_suggestions.h"
+#include <string>
+#include <map>
+#include <memory>
+#include <set>
+#include "ui.h"
+#include <vector>
+#include <cwctype>
+
+using Microsoft::WRL::Callback;
+using Microsoft::WRL::ComPtr;
+
+struct Tab {
+    int id=0;
+    bool starting=false;
+    bool closed=false;
+    bool showing=false;
+
+    ULONGLONG perfHidden=0;
+    ULONGLONG perfRetry=0;
+    bool suspending=false;
+    bool needsProfile=false;
+    int opener=0;
+    bool muted=false,recovering=false;
+    ULONGLONG lastCrash=0,iconSerial=0,navId=0;
+    std::wstring lastURL;
+    std::vector<ComPtr<ICoreWebView2DownloadOperation>> transfers;
+    bool parked=false, ready=false;
+    bool sleeping=false;
+    unsigned long long lastUse=0;
+    HWND list=nullptr, status=nullptr, focusFrom=nullptr;
+
+    std::wstring pending=L"about:blank";
+
+    ComPtr<ICoreWebView2Controller> controller;
+    ComPtr<ICoreWebView2> web;
+
+    ComPtr<ICoreWebView2NewWindowRequestedEventArgs> popup;
+    ComPtr<ICoreWebView2Deferral> deferral;
+};
+
+static HWND parent;
+static ComPtr<ICoreWebView2Environment> env;
+static std::map<int,std::shared_ptr<Tab>> tabs;
+
+static DWORD startup=0, idleMode=1, keepCount=0;
+static bool lowMemory=true;
+static bool swvAdaptive=true;
+static bool swvConserve=false;
+static unsigned long long tick=0;
+static std::wstring switches;
+static ComPtr<ICoreWebView2Controller> spare;
+
+extern "C" void view_tuning(const DWORD* p,BOOL experiments) {
+    startup=p[P_START];
+    idleMode=p[P_IDLE]?1:0;
+    keepCount=p[P_KEEP]==2?3:p[P_KEEP];
+    lowMemory=p[P_MEMORY]!=0;
+    switches.clear();
+    if(!experiments)return;
+    if(p[P_LIMIT])switches=p[P_LIMIT]==1?L"--renderer-process-limit=2":L"--renderer-process-limit=4";
+    if(p[P_TRANSLATE]||p[P_HINTS]) {
+        if(!switches.empty())switches+=L" ";
+        switches+=L"--disable-features=";
+        if(p[P_TRANSLATE])switches+=L"Translate";
+        if(p[P_TRANSLATE]&&p[P_HINTS])switches+=L",";
+        if(p[P_HINTS])switches+=L"OptimizationHints";
+    }
+}
+
+static bool booting=false;
+static bool nativePasswords=false;
+static bool profileDirty=true;
+static ComPtr<ICoreWebView2Profile> sessionProfile;
+static int active=1;
+static int theme=0;
+
+static BOOL visible=TRUE;
+static bool closing=false;
+static bool finished=false;
+
+static RECT bounds={0,86,1000,700};
+
+static std::wstring session;
+static std::wstring profileFolder;
+static std::wstring downloadFolder;
+
+static HANDLE sessionLock=INVALID_HANDLE_VALUE;
+
+static std::shared_ptr<Tab> find_tab(int id) {
+    auto i=tabs.find(id);
+    return i==tabs.end()?nullptr:i->second;
+}
+
+static std::shared_ptr<Tab> current() {
+    return find_tab(active);
+}
+
+static void remove_session(const std::wstring &path) {
+    if(path.empty())return;
+
+    std::wstring source=path;
+    source.push_back(L'\0');
+
+    SHFILEOPSTRUCTW op={};
+    op.wFunc=FO_DELETE;
+    op.pFrom=source.c_str();
+    op.fFlags=FOF_NOCONFIRMATION|FOF_NOERRORUI|FOF_SILENT;
+
+    SHFileOperationW(&op);
+}
+
+static std::wstring make_session() {
+    wchar_t temp[MAX_PATH]={0};
+
+    if(!GetTempPathW(MAX_PATH,temp))return {};
+
+    std::wstring root=std::wstring(temp)+L"Search WV";
+    CreateDirectoryW(root.c_str(),nullptr);
+
+    WIN32_FIND_DATAW data={};
+
+    HANDLE find=FindFirstFileW(
+        (root+L"\\Session-*").c_str(),&data);
+
+    if(find!=INVALID_HANDLE_VALUE) {
+        do {
+            if(!(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ||
+                (data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+                continue;
+
+            std::wstring path=root+L"\\"+data.cFileName;
+
+            HANDLE lock=CreateFileW(
+                (path+L"\\owner.lock").c_str(),
+                GENERIC_READ,0,nullptr,OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,nullptr);
+
+            if(lock!=INVALID_HANDLE_VALUE) {
+                CloseHandle(lock);
+                remove_session(path);
+            }
+
+        }while(FindNextFileW(find,&data));
+
+        FindClose(find);
+    }
+
+    GUID id={};
+    wchar_t name[64]={0};
+
+    if(FAILED(CoCreateGuid(&id)))return {};
+    if(!StringFromGUID2(id,name,64))return {};
+
+    std::wstring path=root+L"\\Session-"+name;
+
+    if(!CreateDirectoryW(path.c_str(),nullptr))return {};
+
+    sessionLock=CreateFileW(
+        (path+L"\\owner.lock").c_str(),
+        GENERIC_READ|GENERIC_WRITE,0,nullptr,CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,nullptr);
+
+    if(sessionLock==INVALID_HANDLE_VALUE) {
+        remove_session(path);
+        return {};
+    }
+
+    CreateDirectoryW((path+L"\\Downloads").c_str(),nullptr);
+
+    return path;
+}
+
+static std::wstring make_profile() {
+    PWSTR local=nullptr;
+
+    if(FAILED(SHGetKnownFolderPath(
+        FOLDERID_LocalAppData,0,nullptr,&local)))
+        return {};
+
+    std::wstring path=std::wstring(local)+L"\\Search WV\\Profile";
+    CoTaskMemFree(local);
+
+    SHCreateDirectoryExW(nullptr,path.c_str(),nullptr);
+
+    DWORD attributes=GetFileAttributesW(path.c_str());
+
+    if(attributes==INVALID_FILE_ATTRIBUTES ||
+        !(attributes&FILE_ATTRIBUTE_DIRECTORY))
+        return {};
+
+    return path;
+}
+
+static std::wstring downloads() {
+    if(!downloadFolder.empty())return downloadFolder;
+    if(session.empty())return {};
+
+    return session+L"\\Downloads";
+}
+
+static ComPtr<ICoreWebView2Profile> get_profile(
+    const std::shared_ptr<Tab> &tab
+) {
+    ComPtr<ICoreWebView2Profile> result;
+
+    if(!tab||!tab->web)return result;
+
+    ComPtr<ICoreWebView2_13> v13;
+
+    if(SUCCEEDED(tab->web.As(&v13)))
+        v13->get_Profile(&result);
+
+    return result;
+}
+
+#include "filters.inc"
+#include "browser_menu.inc"
+#include "tab_events.inc"
+static void apply_profile(const std::shared_ptr<Tab> &tab) {
+    auto profile=get_profile(tab);
+
+    if(!profile)return;
+    sessionProfile=profile;
+    profileDirty=false;
+
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME scheme=
+        theme==1?COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT:
+        theme==2?COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK:
+                 COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO;
+
+    profile->put_PreferredColorScheme(scheme);
+
+    std::wstring path=downloads();
+
+    if(!path.empty()&&!downloadFolder.empty())
+        profile->put_DefaultDownloadFolderPath(path.c_str());
+
+    // Use only the selected password manager.
+    ComPtr<ICoreWebView2Profile6> profile6;
+
+    if(SUCCEEDED(profile.As(&profile6))) {
+        profile6->put_IsPasswordAutosaveEnabled(nativePasswords&&!swv_private());
+
+        // Do not collect unrelated general form autofill data.
+        profile6->put_IsGeneralAutofillEnabled(FALSE);
+    }
+}
+
+static void update_source(const std::shared_ptr<Tab> &tab) {
+    if(!tab||!tab->web)return;
+
+    LPWSTR source=nullptr;
+
+    if(SUCCEEDED(tab->web->get_Source(&source))&&source) {
+        browser_tab_source(tab->id,source);
+        CoTaskMemFree(source);
+    }
+}
+
+static void update_title(const std::shared_ptr<Tab> &tab) {
+    if(!tab||!tab->web)return;
+
+    LPWSTR title=nullptr;
+
+    if(SUCCEEDED(tab->web->get_DocumentTitle(&title))&&title) {
+        browser_tab_title(tab->id,title);
+        CoTaskMemFree(title);
+    }
+}
+
+static ULONGLONG background_delay() {
+    if(!swvAdaptive)return 0;
+    if(swvConserve)return 5000;
+    return idleMode==1 && lowMemory ? 15000 : 30000;
+}
+
+static void suspend_tab(const std::shared_ptr<Tab> &tab) {
+
+    if(!tab||!tab->web||tab->closed||
+       tab->showing||tab->sleeping||
+       tab->suspending||protected_now(tab)||
+       tab->needsProfile||tab->popup||
+       !tab->ready||closing)
+        return;
+
+    if(swvAdaptive) {
+        ULONGLONG now=GetTickCount64();
+
+        if(!tab->perfHidden)
+            tab->perfHidden=now;
+
+        if(now-tab->perfHidden<
+           background_delay())
+            return;
+    }
+
+    {
+        ComPtr<ICoreWebView2_8> guardAudio;
+        BOOL playingNow=FALSE;
+
+        if(FAILED(tab->web.As(&guardAudio))||
+           FAILED(guardAudio->get_IsDocumentPlayingAudio(&playingNow))||
+           playingNow)
+            return;
+    }
+    if(!idleMode)return;
+    if(keepCount&&!swvConserve){
+        DWORD newer=0;
+        for(const auto& item:tabs){
+            const auto& other=item.second;
+            if(other->id!=active&&other->web&&other->lastUse>tab->lastUse)++newer;
+        }
+        if(newer<keepCount)return;
+    }
+    ComPtr<ICoreWebView2_3> v3;
+    if(FAILED(tab->web.As(&v3)))return;
+    std::weak_ptr<Tab> weak=tab;
+    tab->suspending=true;
+    HRESULT hr=v3->TrySuspend(
+        Callback<ICoreWebView2TrySuspendCompletedHandler>(
+            [weak](HRESULT hr,BOOL ok)->HRESULT {
+                auto t=weak.lock();
+                if(!t||t->closed||closing)return S_OK;
+                t->suspending=false;
+                t->sleeping=SUCCEEDED(hr)&&ok&&!t->showing;
+                if(t && t->showing && t->web) {
+                    ComPtr<ICoreWebView2_3> resumed;
+
+                    if(SUCCEEDED(t->web.As(&resumed)))
+                        resumed->Resume();
+                }
+
+                return S_OK;
+            }).Get());
+    if(FAILED(hr))tab->suspending=false;
+}
+
+static bool windowActive=true;
+static void memory_target(const std::shared_ptr<Tab>& t,bool show) {
+    if(!t||!t->web||closing)return;
+    ComPtr<ICoreWebView2_19> control;
+    if(t->web && SUCCEEDED(t->web.As(&control)))
+        control->put_MemoryUsageTargetLevel(((show&&windowActive)||(!lowMemory&&!swvConserve)) ?
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL :
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+}
+
+extern "C" void view_activation(BOOL value) {
+    windowActive=value!=FALSE;
+    auto t=current();
+    if(t&&t->showing)memory_target(t,true);
+}
+
+static void refresh_visibility() {
+    for(auto &entry:tabs) {
+        auto t=entry.second;
+
+        if(!t->controller)continue;
+
+        bool show=!closing && visible &&
+            t->id==active;
+
+        if(show==t->showing)continue;
+
+        t->perfHidden=show?0:GetTickCount64();
+        t->perfRetry=0;
+        if(!show)memory_target(t,false);
+        if(show) {
+            t->lastUse=++tick;
+            t->sleeping=false;
+            t->controller->put_Bounds(bounds);
+            t->controller->put_IsVisible(TRUE);
+
+            if(!t->showing && t->web) {
+                ComPtr<ICoreWebView2_3> v3;
+
+                if(SUCCEEDED(t->web.As(&v3)))
+                    v3->Resume();
+            }
+
+            t->showing=true;
+            memory_target(t,true);
+        } else if(t->showing) {
+            t->controller->put_IsVisible(FALSE);
+            t->showing=false;
+
+            suspend_tab(t);
+        }
+    }
+}
+
+static void register_downloads(const std::shared_ptr<Tab> &tab) {
+    ComPtr<ICoreWebView2_4> v4;
+
+    if(FAILED(tab->web.As(&v4)))return;
+
+    EventRegistrationToken token={};
+
+    v4->add_DownloadStarting(
+        Callback<ICoreWebView2DownloadStartingEventHandler>(
+            [owner=tab->id](ICoreWebView2*,ICoreWebView2DownloadStartingEventArgs *args)
+                ->HRESULT {
+
+                auto source=find_tab(owner);
+
+                LPWSTR original=nullptr;
+
+                if(FAILED(args->get_ResultFilePath(&original))||!original) {
+                    args->put_Cancel(TRUE);
+                    return S_OK;
+                }
+
+                std::wstring name=original;
+                CoTaskMemFree(original);
+
+                size_t slash=name.find_last_of(L"\\/");
+
+                if(slash!=std::wstring::npos)
+                    name=name.substr(slash+1);
+
+                std::wstring dir=downloads();
+
+                if(dir.empty()||name.empty()||name==L"."||name==L"..") {
+                    args->put_Cancel(TRUE);
+                    return S_OK;
+                }
+
+                SHCreateDirectoryExW(nullptr,dir.c_str(),nullptr);
+
+                std::wstring target=dir+L"\\"+name;
+
+                size_t dot=name.find_last_of(L'.');
+
+                std::wstring stem=dot==std::wstring::npos
+                    ?name:name.substr(0,dot);
+
+                std::wstring ext=dot==std::wstring::npos
+                    ?L"":name.substr(dot);
+
+                for(int i=1;
+                    GetFileAttributesW(target.c_str())!=INVALID_FILE_ATTRIBUTES;
+                    ++i) {
+
+                    target=dir+L"\\"+stem+
+                        L" ("+std::to_wstring(i)+L")"+ext;
+                }
+
+                if(FAILED(args->put_ResultFilePath(target.c_str()))) {
+                    args->put_Cancel(TRUE);
+                    return S_OK;
+                }
+
+                ComPtr<ICoreWebView2DownloadOperation> op;
+                if(source&&SUCCEEDED(args->get_DownloadOperation(&op))&&op)
+                    source->transfers.push_back(op);
+                args->put_Handled(TRUE);
+
+                return S_OK;
+            }).Get(),&token);
+}
+
+static void start_tab(const std::shared_ptr<Tab> &tab);
+
+static void complete_popup(
+    const std::shared_ptr<Tab> &tab,bool success
+) {
+    if(tab->popup) {
+        if(success && tab->web) {
+            if(FAILED(tab->popup->put_NewWindow(tab->web.Get())))
+                tab->popup->put_Handled(TRUE);
+        } else {
+            tab->popup->put_Handled(TRUE);
+        }
+
+        if(tab->deferral)tab->deferral->Complete();
+
+        tab->popup.Reset();
+        tab->deferral.Reset();
+    }
+}
+
+static void setup_events(const std::shared_ptr<Tab> &tab) {
+    filters::attach(tab->web.Get());
+    extra_events(tab);
+    int id=tab->id;
+    EventRegistrationToken token={};
+
+    ComPtr<ICoreWebView2_8> audio;
+    if(SUCCEEDED(tab->web.As(&audio))) {
+        audio->add_IsDocumentPlayingAudioChanged(
+            Callback<ICoreWebView2IsDocumentPlayingAudioChangedEventHandler>(
+                [id](ICoreWebView2*,IUnknown*)->HRESULT {
+                    auto t=find_tab(id);
+                    if(t&&!t->showing)suspend_tab(t);
+                    return S_OK;
+                }).Get(),&token);
+    }
+
+    tab->web->add_NavigationStarting(
+        Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [id](ICoreWebView2* web,ICoreWebView2NavigationStartingEventArgs* args)->HRESULT {
+                auto t=find_tab(id);
+                if(t&&t->web.Get()==web) {
+                    args->get_NavigationId(&t->navId);
+                    browser_indicator(id,TRUE);++t->iconSerial;
+                    browser_icon(id,nullptr);
+                    t->ready=t->sleeping=false;
+                }
+                return S_OK;
+            }).Get(),&token);
+    // A tab may finish starting after the user has already switched away.
+    tab->web->add_NavigationCompleted(
+        Callback<ICoreWebView2NavigationCompletedEventHandler>(
+            [id](ICoreWebView2* web,ICoreWebView2NavigationCompletedEventArgs* args)->HRESULT {
+                auto t=find_tab(id);
+                if(!t||t->web.Get()!=web||closing)return S_OK;
+                UINT64 nav=0;args->get_NavigationId(&nav);
+                if(nav&&t->navId&&nav!=t->navId)return S_OK;
+                browser_indicator(id,FALSE);
+                BOOL success=FALSE;
+                t->ready=SUCCEEDED(args->get_IsSuccess(&success))&&success;
+                if(t->ready){
+                    auto entry=library_ui::read(t);
+                    t->lastURL=entry.url;
+                    library_ui::record(library_ui::history,entry,200);
+                }
+                if(!t->showing)suspend_tab(t);
+                return S_OK;
+            }).Get(),&token);
+
+    tab->web->add_SourceChanged(
+        Callback<ICoreWebView2SourceChangedEventHandler>(
+            [id](ICoreWebView2*,ICoreWebView2SourceChangedEventArgs*)
+                ->HRESULT {
+
+                update_source(find_tab(id));
+                return S_OK;
+            }).Get(),&token);
+
+    tab->web->add_DocumentTitleChanged(
+        Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
+            [id](ICoreWebView2*,IUnknown*)->HRESULT {
+                update_title(find_tab(id));
+                return S_OK;
+            }).Get(),&token);
+
+    tab->web->add_WindowCloseRequested(
+        Callback<ICoreWebView2WindowCloseRequestedEventHandler>(
+            [id](ICoreWebView2*,IUnknown*)->HRESULT {
+                PostMessageW(parent,SWV_TAB_CLOSED,id,0);
+                return S_OK;
+            }).Get(),&token);
+
+    tab->web->add_NewWindowRequested(
+        Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+            [id](ICoreWebView2*,ICoreWebView2NewWindowRequestedEventArgs *args)
+                ->HRESULT {
+
+                if(closing) {
+                    args->put_Handled(TRUE);
+                    return S_OK;
+                }
+
+                ComPtr<ICoreWebView2Deferral> deferral;
+
+                if(FAILED(args->GetDeferral(&deferral))) {
+                    args->put_Handled(TRUE);
+                    return S_OK;
+                }
+
+                int newId=browser_popup();
+
+                if(!newId) {
+                    args->put_Handled(TRUE);
+                    deferral->Complete();
+                    return S_OK;
+                }
+
+                auto t=std::make_shared<Tab>();
+
+                auto opener=find_tab(id);
+                if(opener)t->opener=id;
+                t->id=newId;
+                t->popup=args;
+                t->deferral=deferral;
+
+                tabs[newId]=t;
+                active=newId;
+
+                start_tab(t);
+                refresh_visibility();
+
+                return S_OK;
+            }).Get(),&token);
+
+    tab->controller->add_AcceleratorKeyPressed(
+        Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+            [](ICoreWebView2Controller*,
+               ICoreWebView2AcceleratorKeyPressedEventArgs *args)
+                ->HRESULT {
+
+                COREWEBVIEW2_KEY_EVENT_KIND kind;
+                UINT key=0;
+
+                args->get_KeyEventKind(&kind);
+                args->get_VirtualKey(&key);
+
+                if(kind!=COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
+                   kind!=COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
+                    return S_OK;
+
+                bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0;
+                bool alt=(GetKeyState(VK_MENU)&0x8000)!=0;
+                bool shift=(GetKeyState(VK_SHIFT)&0x8000)!=0;
+
+                int action=A_NONE;
+
+                if(key==VK_F11)action=A_FULL;
+                else if(key==VK_ESCAPE){PostMessageW(parent,SWV_ACTION,A_STOP,0);return S_OK;}
+                else if(ctrl&&key=='N')action=shift?A_PRIVATE:A_WINDOW;
+                else if(ctrl&&key=='H')action=A_HISTORY;
+                else if(ctrl&&key=='D')action=A_BOOKMARK;
+                else if(ctrl&&shift&&key=='B')action=A_BOOKS;
+                else if(ctrl&&key=='T')action=shift?A_REOPEN:A_NEW_TAB;
+                else if(ctrl&&key=='W')action=A_CLOSE_TAB;
+                else if(ctrl&&key==VK_TAB)
+                    action=shift?A_PREV_TAB:A_NEXT_TAB;
+
+                else if(ctrl&&key=='L')action=A_FOCUS;
+                else if(ctrl&&key==VK_OEM_COMMA)action=A_SETTINGS;
+                else if(key==VK_F5)action=A_RELOAD;
+                else if(alt&&key==VK_LEFT)action=A_BACK;
+                else if(alt&&key==VK_RIGHT)action=A_FORWARD;
+
+                if(action!=A_NONE) {
+                    args->put_Handled(TRUE);
+                    PostMessageW(parent,SWV_ACTION,action,0);
+                }
+
+                return S_OK;
+            }).Get(),&token);
+
+    register_downloads(tab);
+}
+
+static void start_tab(const std::shared_ptr<Tab> &tab) {
+    if(!env||!tab||tab->parked||tab->controller||tab->starting||tab->closed||closing||
+       (!tab->popup&&!tab->needsProfile&&tab->pending==L"about:blank"))
+        return;
+
+    tab->starting=true;
+
+    auto attach=
+            [tab](HRESULT hr,ICoreWebView2Controller *created)->HRESULT {
+
+                tab->starting=false;
+                if(tab->closed||closing) {
+                    if(created)created->Close();
+
+                    complete_popup(tab,false);
+                    return S_OK;
+                }
+
+                if(FAILED(hr)||!created) {
+                    PostMessageW(parent,SWV_ERROR,0,0);
+                    complete_popup(tab,false);
+                    browser_tab_title(tab->id,L"Unable to load tab");
+                    return S_OK;
+                }
+
+                tab->controller=created;
+
+                if(FAILED(created->get_CoreWebView2(&tab->web))||!tab->web) {
+                    complete_popup(tab,false);
+
+                    created->Close();
+                    tab->controller.Reset();
+
+                    browser_tab_title(tab->id,L"Unable to load tab");
+                    return S_OK;
+                }
+
+                if(!visible||tab->id!=active)created->put_Bounds(bounds);
+                created->put_IsVisible(FALSE);
+                tab->showing=false;
+
+                if(!swv_private()&&!nativePasswords)swv_login::attach(tab->web.Get(),parent);
+                ComPtr<ICoreWebView2Settings> cfg;
+                ComPtr<ICoreWebView2Settings4> passwords;
+                if(SUCCEEDED(tab->web->get_Settings(&cfg))&&cfg&&SUCCEEDED(cfg.As(&passwords))){
+                    passwords->put_IsPasswordAutosaveEnabled(nativePasswords&&!swv_private());
+                    passwords->put_IsGeneralAutofillEnabled(FALSE);
+                }
+                swvd_attach(tab->web.Get());
+                setup_events(tab);
+                if(profileDirty)apply_profile(tab);
+
+                // Authentication popups retain their opener relationship.
+                if(tab->popup)
+                    complete_popup(tab,true);
+                else
+                    tab->web->Navigate(tab->pending.c_str());
+                std::wstring().swap(tab->pending);
+
+                refresh_visibility();
+                if(!tab->showing)memory_target(tab,false);
+                if(tab->showing && tab->focusFrom && GetFocus()==tab->focusFrom &&
+                   GetForegroundWindow()==parent)view_focus();
+                tab->focusFrom=nullptr;
+                if(tab->needsProfile && IsWindow(tab->list) && IsWindow(tab->status))
+                    view_list_sites(tab->list,tab->status);
+                tab->needsProfile=false;
+                return S_OK;
+            };
+    if(spare&&!tab->popup) {
+        auto cached=spare;
+        spare.Reset();
+        attach(S_OK,cached.Get());
+        return;
+    }
+    auto callback=Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(std::move(attach));
+    HRESULT result=E_FAIL;
+    if(swv_private()){
+        ComPtr<ICoreWebView2Environment10> api;
+        ComPtr<ICoreWebView2ControllerOptions> opt;
+        if(SUCCEEDED(env.As(&api))&&SUCCEEDED(api->CreateCoreWebView2ControllerOptions(&opt))&&
+           SUCCEEDED(opt->put_IsInPrivateModeEnabled(TRUE)))
+            result=api->CreateCoreWebView2ControllerWithOptions(parent,opt.Get(),callback.Get());
+    }else result=env->CreateCoreWebView2Controller(parent,callback.Get());
+    if(FAILED(result)) {
+        PostMessageW(parent,SWV_ERROR,0,0);
+        complete_popup(tab,false);
+
+        tab->starting=false;
+        browser_tab_title(tab->id,L"Unable to create tab");
+    }
+}
+
+// Native tabs have no WebView, browser process, or session directory.
+static bool request_engine(const std::shared_ptr<Tab>& tab,bool warm=false) {
+    if(!tab||closing||tab->closed)return false;
+    if(!warm&&!tab->needsProfile && tab->pending==L"about:blank")return true;
+    if(env) { start_tab(tab); return true; }
+    if(booting)return true;
+    if(session.empty())session=make_session();
+    if(session.empty())return false;
+    if(profileFolder.empty())profileFolder=swv_private()?session+L"\\PrivateProfile":make_profile();
+    if(session.empty()||profileFolder.empty())return false;
+    ComPtr<ICoreWebView2EnvironmentOptions> options;
+    BOOL swvAnimations=TRUE;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        &swvAnimations,
+        0
+    );
+
+    std::wstring swvSwitches=switches;
+
+    if(!swvSwitches.empty())
+        swvSwitches+=L" ";
+
+    swvSwitches+=
+        ((swv_mode_flags()&4)&&swvAnimations)
+        ?L"--enable-smooth-scrolling"
+        :L"--disable-smooth-scrolling";
+
+    if(!swvSwitches.empty()) {
+        auto flags=Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
+        if(!flags||FAILED(flags->put_AdditionalBrowserArguments(swvSwitches.c_str()))||
+            FAILED(flags.As(&options)))return false;
+    }
+    booting=true;
+    // Permanent user data folder. Never delete it during session cleanup.
+    HRESULT result=CreateCoreWebView2EnvironmentWithOptions(
+        nullptr,profileFolder.c_str(),options.Get(),
+
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [warm](HRESULT hr,ICoreWebView2Environment *created)->HRESULT {
+
+                booting=false;
+                if(closing)return S_OK;
+                if(FAILED(hr)||!created) {
+                    PostMessageW(parent,SWV_ERROR,0,0);
+                    return S_OK;
+                }
+
+                env=created;
+                if(!swv_private())SetPropW(parent,L"SearchWV.Normal.Active",(HANDLE)1);
+
+                bool busy=false;
+                for(auto &entry:tabs) {
+                    start_tab(entry.second);
+                    busy=busy||entry.second->starting||entry.second->controller;
+                }
+                // Warm at most one unused controller. Drop it if a real request won the race.
+                if(!swv_private()&&warm&&startup==2&&!busy&&!swvConserve) {
+                    env->CreateCoreWebView2Controller(parent,
+                        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                            [](HRESULT hr,ICoreWebView2Controller* ctrl)->HRESULT {
+                                if(!ctrl)return S_OK;
+                                bool used=closing||swvConserve||FAILED(hr);
+                                for(auto& e:tabs)if(e.second->starting||e.second->controller)used=true;
+                                if(used||FAILED(ctrl->put_IsVisible(FALSE)))ctrl->Close();
+                                else spare=ctrl;
+                                return S_OK;
+                            }).Get());
+                }
+
+                return S_OK;
+            }).Get());
+
+    if(FAILED(result))booting=false;
+    return SUCCEEDED(result);
+}
+
+extern "C" BOOL view_create(HWND hwnd,const wchar_t *home) {
+    parent=hwnd;
+    DWORD filter=0,bytes=sizeof(filter);
+    RegGetValueW(HKEY_CURRENT_USER,L"Software\\Search WV",L"BlockAds",RRF_RT_REG_DWORD,nullptr,&filter,&bytes);
+    filters::enabled=filter!=0;
+    quick::load();
+    if(!swv_private()){
+        DWORD value=0,size=sizeof(value);
+        RegGetValueW(HKEY_CURRENT_USER,L"Software\\Search WV",L"NativePasswords",RRF_RT_REG_DWORD,nullptr,&value,&size);
+        nativePasswords=value==1;
+    }
+    closing=false;
+    finished=false;
+    auto first=std::make_shared<Tab>();
+    first->id=1;
+    first->pending=home?home:L"about:blank";
+    tabs[1]=first;
+    active=1;
+    return request_engine(first,startup!=0&&!swvConserve);
+}
+
+extern "C" void view_new_tab(int id,const wchar_t *url) {
+    if(closing)return;
+
+    auto t=std::make_shared<Tab>();
+
+    t->id=id;
+    t->pending=url?url:L"about:blank";
+
+    tabs[id]=t;
+    active=id;
+
+    if(!request_engine(t))PostMessageW(parent,SWV_ERROR,0,0);
+    refresh_visibility();
+}
+
+extern "C" void view_select_tab(int id) {
+    active=id;
+
+    refresh_visibility();
+    auto t=current();
+    if(t&&t->parked) {
+        t->parked=false;
+        if(!request_engine(t))PostMessageW(parent,SWV_ERROR,0,0);
+    }
+    if(t&&!t->web && t->pending!=L"about:blank")browser_source(t->pending.c_str());
+    else update_source(t);
+}
+
+static void release_tab(const std::shared_ptr<Tab> &tab) {
+    if(!tab)return;
+
+    tab->closed=true;
+    complete_popup(tab,false);
+
+    if(tab->controller)tab->controller->Close();
+
+    tab->web.Reset();
+    tab->controller.Reset();
+}
+
+#include "recover.inc"
+extern "C" void view_close_tab(int id) {
+    auto i=tabs.find(id);
+
+    if(i==tabs.end())return;
+
+    release_tab(i->second);
+    tabs.erase(i);
+}
+
+extern "C" void view_resize(RECT r) {
+    if(EqualRect(&r,&bounds))return;
+    bounds=r;
+
+    auto t=current();
+
+    if(t&&t->showing&&t->controller&&r.right>r.left&&r.bottom>r.top)
+        t->controller->put_Bounds(r);
+}
+
+extern "C" void view_visible(BOOL value) {
+    if(value==visible)return;
+    visible=value;
+    refresh_visibility();
+}
+
+extern "C" void view_navigate(const wchar_t *url) {
+    auto t=current();
+
+    if(!t||!url||closing)return;
+
+    if(t->web) {
+        t->web->Navigate(url);
+        return;
+    }
+    t->pending=url;
+    if(!request_engine(t))PostMessageW(parent,SWV_ERROR,0,0);
+}
+
+extern "C" void view_back(void) {
+    auto t=current();
+
+    if(!t||!t->web)return;
+
+    BOOL enabled=FALSE;
+
+    t->web->get_CanGoBack(&enabled);
+
+    if(enabled)t->web->GoBack();
+}
+
+extern "C" void view_forward(void) {
+    auto t=current();
+
+    if(!t||!t->web)return;
+
+    BOOL enabled=FALSE;
+
+    t->web->get_CanGoForward(&enabled);
+
+    if(enabled)t->web->GoForward();
+}
+
+extern "C" void view_reload(void) {
+    auto t=current();
+
+    if(t&&t->web)t->web->Reload();
+    else if(t&&!request_engine(t))PostMessageW(parent,SWV_ERROR,0,0);
+}
+
+extern "C" void view_focus(void) {
+    auto t=current();
+
+    if(t&&!t->controller&&visible)t->focusFrom=GetFocus();
+    if(t&&t->controller&&visible&&t->showing)
+        t->controller->MoveFocus(
+            COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+}
+
+extern "C" void view_preferences(int value,const wchar_t *folder) {
+    theme=value;
+    downloadFolder=folder?folder:L"";
+
+    // Every controller uses the same default profile.
+    for(auto &entry:tabs) {
+        if(entry.second->web){apply_profile(entry.second);return;}
+    }
+    // Reapply the new preferences on the next controller.
+    profileDirty=true;
+}
+
+extern "C" void view_downloads(void) {
+    std::wstring dir=downloads();
+
+    if(dir.empty()){MessageBoxW(parent,L"The temporary folder is created when browsing starts.",L"Search WV",MB_ICONINFORMATION);return;}
+    if(!dir.empty()) {
+        SHCreateDirectoryExW(nullptr,dir.c_str(),nullptr);
+
+        ShellExecuteW(parent,L"open",dir.c_str(),
+            nullptr,nullptr,SW_SHOWNORMAL);
+    }
+}
+
+extern "C" BOOL view_choose_folder(
+    HWND owner,wchar_t *result,DWORD length
+) {
+    ComPtr<IFileDialog> dialog;
+
+    if(FAILED(CoCreateInstance(
+        CLSID_FileOpenDialog,nullptr,
+        CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog))))
+        return FALSE;
+
+    DWORD options=0;
+    dialog->GetOptions(&options);
+
+    dialog->SetOptions(options|
+        FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST);
+
+    dialog->SetTitle(L"Choose download folder");
+
+    if(FAILED(dialog->Show(owner)))return FALSE;
+
+    ComPtr<IShellItem> item;
+
+    if(FAILED(dialog->GetResult(&item)))return FALSE;
+
+    PWSTR name=nullptr;
+
+    if(FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&name)))
+        return FALSE;
+
+    BOOL ok=wcslen(name)<length;
+
+    if(ok)wcscpy_s(result,length,name);
+
+    CoTaskMemFree(name);
+
+    return ok;
+}
+
+#include "cleanup.inc"
+extern "C" void view_finish_close(void) {
+    if(finished)return;
+
+    finished=true;
+
+    KillTimer(parent,SWV_CLOSE_TIMER);
+
+    for(auto &entry:tabs)
+        release_tab(entry.second);
+
+    tabs.clear();
+    if(spare)spare->Close();
+    spare.Reset();
+    sessionProfile.Reset();
+    env.Reset();
+
+    if(sessionLock!=INVALID_HANDLE_VALUE) {
+        CloseHandle(sessionLock);
+        sessionLock=INVALID_HANDLE_VALUE;
+    }
+
+    // Only temporary session files are removed here.
+    view_maintenance();
+}
+
+extern "C" void view_close(void) {
+    if(closing)return;
+
+    closing=true;
+
+    auto profile=sessionProfile;
+
+    for(auto &entry:tabs) {
+        auto t=entry.second;
+
+        if(!profile)profile=get_profile(t);
+
+        if(t->controller)t->controller->put_IsVisible(FALSE);
+    }
+
+    RemovePropW(parent,L"SearchWV.Normal.Active");
+    bool other=false;EnumWindows(other_normal,(LPARAM)&other);
+    if(swv_private()||other){view_finish_close();return;}
+    ComPtr<ICoreWebView2Profile2> profile2;
+
+    if(profile && SUCCEEDED(profile.As(&profile2))) {
+
+        // Clear disposable browsing data without removing passwords,
+        // account cookies, or the site storage required for sign-ins.
+        auto kinds=static_cast<COREWEBVIEW2_BROWSING_DATA_KINDS>(
+            COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE |
+            COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY |
+            COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY
+        );
+
+        if(!SetTimer(parent,SWV_CLOSE_TIMER,5000,nullptr)){view_timeout();return;}
+
+        HRESULT hr=profile2->ClearBrowsingData(
+            kinds,
+
+            Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>(
+                [](HRESULT result)->HRESULT {
+                    if(finished)return S_OK;
+                    clearFailed=FAILED(result);
+                    PostMessageW(parent,SWV_FINALIZE,0,0);
+                    return S_OK;
+                }).Get());
+
+        if(SUCCEEDED(hr))return;
+    }
+
+    if(env)clearFailed=true;
+    view_finish_close();
+}
+static std::shared_ptr<Tab> ready_tab() {
+    auto t=current();
+
+    if(t&&t->web)return t;
+
+    for(auto &entry:tabs)
+        if(entry.second->web)return entry.second;
+
+    return nullptr;
+}
+
+static ComPtr<ICoreWebView2CookieManager> cookie_manager() {
+    ComPtr<ICoreWebView2CookieManager> result;
+
+    auto tab=ready_tab();
+
+    if(!tab)return result;
+
+    ComPtr<ICoreWebView2_2> v2;
+
+    if(SUCCEEDED(tab->web.As(&v2)))
+        v2->get_CookieManager(&result);
+
+    return result;
+}
+
+static void status_text(HWND status,const wchar_t *text) {
+    if(status&&IsWindow(status))
+        SetWindowTextW(status,text);
+}
+
+extern "C" void view_list_sites(HWND list,HWND status) {
+    auto cookies=cookie_manager();
+
+    if(!cookies) {
+        auto t=current();
+        if(!t||closing)return;
+        if(t->web){status_text(status,L"Cookie access unavailable.");return;}
+        t->needsProfile=true;
+        t->list=list;
+        t->status=status;
+        status_text(status,request_engine(t) ? L"Loading website data..." :
+            L"Could not start WebView2. Click Refresh to retry.");
+        return;
+    }
+
+    status_text(status,L"Reading saved website domains...");
+
+    HRESULT result=cookies->GetCookies(
+        L"",
+
+        Callback<ICoreWebView2GetCookiesCompletedHandler>(
+            [list,status](HRESULT hr,ICoreWebView2CookieList *items)->HRESULT {
+
+                if(!IsWindow(list))return S_OK;
+
+                if(FAILED(hr)||!items) {
+                    status_text(status,L"Unable to list website data.");
+                    return S_OK;
+                }
+
+                std::set<std::wstring> domains;
+                UINT count=0;
+
+                items->get_Count(&count);
+
+                for(UINT i=0;i<count;++i) {
+                    ComPtr<ICoreWebView2Cookie> cookie;
+
+                    if(FAILED(items->GetValueAtIndex(i,&cookie)))
+                        continue;
+
+                    LPWSTR domain=nullptr;
+
+                    if(SUCCEEDED(cookie->get_Domain(&domain))&&domain) {
+                        domains.insert(domain);
+                        CoTaskMemFree(domain);
+                    }
+                }
+
+                SendMessageW(list,LB_RESETCONTENT,0,0);
+
+                for(const auto &domain:domains)
+                    SendMessageW(list,LB_ADDSTRING,0,
+                        (LPARAM)domain.c_str());
+
+                status_text(status,domains.empty()
+                    ? L"No saved website cookies."
+                    : L"Website domains refreshed.");
+
+                return S_OK;
+            }).Get());
+
+    if(FAILED(result))
+        status_text(status,L"Unable to load website domains.");
+}
+
+extern "C" void view_forget_site(
+    const wchar_t *domain,HWND list,HWND status
+) {
+    auto cookies=cookie_manager();
+
+    if(!cookies)return;
+
+    std::wstring selected=domain;
+
+    cookies->GetCookies(L"",
+        Callback<ICoreWebView2GetCookiesCompletedHandler>(
+            [cookies,selected,list,status](
+                HRESULT hr,ICoreWebView2CookieList *items
+            )->HRESULT {
+
+                if(FAILED(hr)||!items)return S_OK;
+
+                UINT count=0;
+                items->get_Count(&count);
+
+                for(UINT i=0;i<count;++i) {
+                    ComPtr<ICoreWebView2Cookie> cookie;
+
+                    if(FAILED(items->GetValueAtIndex(i,&cookie)))
+                        continue;
+
+                    LPWSTR domain=nullptr;
+
+                    if(SUCCEEDED(cookie->get_Domain(&domain))&&domain) {
+                        if(selected==domain)
+                            cookies->DeleteCookie(cookie.Get());
+
+                        CoTaskMemFree(domain);
+                    }
+                }
+
+                if(IsWindow(list))
+                    view_list_sites(list,status);
+
+                return S_OK;
+            }).Get());
+}
+
+extern "C" void view_clear_saved_data(
+    int kind,HWND list,HWND status
+) {
+    auto tab=ready_tab();
+    auto profile=sessionProfile?sessionProfile:get_profile(tab);
+    if(!profile) {
+        status_text(status,L"Click Refresh to load the profile, then try again.");
+        return;
+    }
+
+    ComPtr<ICoreWebView2Profile2> v2;
+
+    if(FAILED(profile.As(&v2))) {
+        status_text(status,L"This runtime does not support data management.");
+        return;
+    }
+
+    COREWEBVIEW2_BROWSING_DATA_KINDS flags=
+        kind==1
+        ? COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE
+        : COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE;
+
+    status_text(status,L"Clearing selected data...");
+
+    HRESULT result=v2->ClearBrowsingData(flags,
+
+        Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>(
+            [kind,list,status](HRESULT hr)->HRESULT {
+
+                status_text(status,SUCCEEDED(hr)?
+                    L"Selected data cleared.":
+                    L"Unable to clear selected data.");
+
+                if(kind==2 && SUCCEEDED(hr) && IsWindow(list))
+                    view_list_sites(list,status);
+
+                return S_OK;
+            }).Get());
+
+    if(FAILED(result))
+        status_text(status,L"Unable to begin data cleanup.");
+}
+
+
+// SWV_LOGIN_SUGGESTIONS_V3
+namespace swv_login {
+
+static bool active(
+    ICoreWebView2* web,
+    HWND host,
+    bool checkPointer
+) {
+    auto tab = current();
+
+    if (
+        !tab ||
+        !tab->web ||
+        tab->web.Get() != web ||
+        !tab->controller ||
+        !IsWindow(host)
+    ) return false;
+
+    HWND foreground = GetForegroundWindow();
+
+    if (foreground != GetAncestor(host, GA_ROOT))
+        return false;
+
+    BOOL visible = FALSE;
+
+    if (
+        FAILED(tab->controller->get_IsVisible(
+            &visible
+        )) ||
+        !visible
+    ) return false;
+
+    if (!checkPointer)
+        return true;
+
+    RECT bounds{};
+    POINT point{};
+
+    if (FAILED(tab->controller->get_Bounds(
+        &bounds
+    ))) return false;
+
+    if (!GetCursorPos(&point))
+        return false;
+
+    ScreenToClient(host, &point);
+
+    return PtInRect(&bounds, point) != FALSE;
+}
+
+}
+
+
+// SWV_ADAPTIVE_FIXED_V2
+
+#include <psapi.h>
+#include <set>
+
+#pragma comment(lib,"psapi.lib")
+
+namespace swv_adaptive {
+
+static bool minecraft=false;
+static bool pressure=false;
+static bool battery=false;
+
+static DWORD available=0;
+static DWORD total=0;
+
+static wchar_t status[256]=L"";
+static wchar_t stats[256]=L"";
+
+static BOOL CALLBACK detect_game(HWND w,LPARAM data) {
+    if(!IsWindowVisible(w))return TRUE;
+
+    wchar_t cls[128]={};
+
+    if(!GetClassNameW(w,cls,128))
+        return TRUE;
+
+    if(_wcsicmp(cls,L"LWJGL")&&
+       _wcsicmp(cls,L"GLFW30")&&
+       _wcsicmp(cls,L"GLFW")&&
+       _wcsicmp(cls,L"SunAwtFrame"))
+        return TRUE;
+
+    wchar_t title[512]={};
+    GetWindowTextW(w,title,512);
+
+    if(!wcsstr(title,L"Minecraft")&&
+       !wcsstr(title,L"minecraft"))
+        return TRUE;
+
+    DWORD pid=0;
+    GetWindowThreadProcessId(w,&pid);
+
+    if(!pid)return TRUE;
+
+    HANDLE process=OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE,pid
+    );
+
+    if(!process)return TRUE;
+
+    wchar_t path[4096]={};
+    DWORD length=4096;
+
+    BOOL valid=QueryFullProcessImageNameW(
+        process,0,path,&length
+    );
+
+    CloseHandle(process);
+
+    if(!valid)return TRUE;
+
+    const wchar_t* name=wcsrchr(path,L'\\');
+    name=name?name+1:path;
+
+    if(_wcsicmp(name,L"javaw.exe")&&
+       _wcsicmp(name,L"java.exe"))
+        return TRUE;
+
+    *reinterpret_cast<bool*>(data)=true;
+    return FALSE;
+}
+
+static void sample_system() {
+    MEMORYSTATUSEX memory={};
+    memory.dwLength=sizeof(memory);
+
+    if(GlobalMemoryStatusEx(&memory)) {
+        available=(DWORD)(memory.ullAvailPhys>>20);
+        total=(DWORD)(memory.ullTotalPhys>>20);
+
+        if(available<1024)
+            pressure=true;
+        else if(available>1536)
+            pressure=false;
+    }
+
+    SYSTEM_POWER_STATUS power={};
+
+    if(GetSystemPowerStatus(&power)) {
+        battery=
+            power.ACLineStatus==0&&
+            power.BatteryLifePercent!=255&&
+            power.BatteryLifePercent<=30;
+    }
+
+    minecraft=false;
+
+    if(swvAdaptive)
+        EnumWindows(
+            detect_game,
+            reinterpret_cast<LPARAM>(&minecraft)
+        );
+
+    swvConserve=swvAdaptive&&
+        (minecraft||pressure||battery);
+}
+
+static void sample_browser() {
+    int live=0;
+    int sleeping=0;
+    int parked=0;
+    int measured=0;
+
+    std::set<DWORD> ids;
+    ids.insert(GetCurrentProcessId());
+
+    for(auto& entry:tabs) {
+        auto t=entry.second;
+
+        if(!t||t->closed)continue;
+
+        if(t->parked)
+            ++parked;
+        else if(t->sleeping)
+            ++sleeping;
+        else if(t->web)
+            ++live;
+
+    }
+
+    if(env) {
+        ComPtr<ICoreWebView2Environment8> e8;
+
+        if(SUCCEEDED(env.As(&e8))) {
+            ComPtr<ICoreWebView2ProcessInfoCollection> list;
+
+            if(SUCCEEDED(e8->GetProcessInfos(&list))&&list) {
+                UINT32 count=0;
+                list->get_Count(&count);
+
+                for(UINT32 i=0;i<count;i++) {
+                    ComPtr<ICoreWebView2ProcessInfo> info;
+
+                    if(FAILED(list->GetValueAtIndex(i,&info))||
+                       !info)continue;
+
+                    INT32 id=0;
+
+                    if(SUCCEEDED(info->get_ProcessId(&id))&&id>0)
+                        ids.insert((DWORD)id);
+                }
+            }
+        }
+    }
+
+    unsigned long long bytes=0;
+
+    for(DWORD id:ids) {
+        HANDLE process=OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION|
+            PROCESS_VM_READ,
+            FALSE,id
+        );
+
+        if(!process)continue;
+
+        PROCESS_MEMORY_COUNTERS_EX counters={};
+        counters.cb=sizeof(counters);
+
+        if(GetProcessMemoryInfo(
+            process,
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+            sizeof(counters)
+        )) {
+            bytes+=counters.PrivateUsage;
+            ++measured;
+        }
+
+        CloseHandle(process);
+    }
+
+    const wchar_t* mode=
+        !swvAdaptive?L"Manual":
+        minecraft?L"Minecraft":
+        pressure?L"Low RAM":
+        battery?L"Battery saver":
+        L"Balanced";
+
+    swprintf_s(
+        status,256,
+        L"%ls  |  Available RAM: %lu / %lu MiB  |  Processes: %d",
+        mode,available,total,measured
+    );
+
+    swprintf_s(
+        stats,256,
+        L"Private commit: %llu MiB  |  Live: %d  |  Sleeping: %d  |  Parked: %d",
+        bytes>>20,live,sleeping,parked
+    );
+}
+
+}
+
+extern "C" BOOL swv_perf_enabled(void) {
+    return swvAdaptive?TRUE:FALSE;
+}
+
+extern "C" const wchar_t* swv_perf_status(void) {
+    return swv_adaptive::status;
+}
+
+extern "C" const wchar_t* swv_perf_stats(void) {
+    return swv_adaptive::stats;
+}
+
+extern "C" void swv_perf_init(void) {
+    DWORD value=1;
+    DWORD bytes=sizeof(value);
+
+    if(RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Search WV",
+        L"AdaptivePerformance",
+        RRF_RT_REG_DWORD,
+        nullptr,&value,&bytes
+    )!=ERROR_SUCCESS)
+        value=1;
+
+    swvAdaptive=value!=0;
+
+    swv_adaptive::sample_system();
+    swv_adaptive::sample_browser();
+}
+
+extern "C" void swv_perf_poll(BOOL dashboard) {
+    if(closing)return;
+
+    bool previous=swvConserve;
+
+    swv_adaptive::sample_system();
+
+    if(swvConserve&&spare) {
+        spare->Close();
+        spare.Reset();
+    }
+
+    ULONGLONG now=GetTickCount64();
+
+    for(auto& item:tabs) {
+        auto t=item.second;
+
+        if(!t||t->closed)continue;
+
+
+        if(previous!=swvConserve&&!t->sleeping&&!t->suspending)
+            memory_target(t,t->showing);
+        if(!t->web||t->parked||t->showing)
+            continue;
+
+        if(t->id==active&&visible)
+            continue;
+
+
+
+
+        if(!idleMode||
+           t->sleeping||
+           t->suspending||
+           !t->ready||
+           protected_now(t)||
+           t->popup||
+           t->needsProfile)
+            continue;
+
+        if(!t->perfHidden)
+            t->perfHidden=now;
+
+        ULONGLONG delay=background_delay();
+
+
+        if(now-t->perfHidden<delay)
+            continue;
+
+        if(now<t->perfRetry)
+            continue;
+
+        t->perfRetry=now+30000;
+
+        suspend_tab(t);
+    }
+
+    if(dashboard)
+        swv_adaptive::sample_browser();
+}
+
+extern "C" void swv_perf_toggle(void) {
+    swvAdaptive=!swvAdaptive;
+    if(swv_private()){swv_perf_poll(TRUE);return;}
+
+    DWORD value=swvAdaptive?1:0;
+
+    RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Search WV",
+        L"AdaptivePerformance",
+        REG_DWORD,&value,sizeof(value)
+    );
+
+    swv_perf_poll(TRUE);
+}

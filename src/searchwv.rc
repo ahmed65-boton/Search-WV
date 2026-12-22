@@ -1,0 +1,3 @@
+#include "resource.h"
+IDI_SEARCHWV ICON "assets/search_wv.ico"
+IDR_SEARCHWV_LOGO RCDATA "assets/search_wv.png"

@@ -1,0 +1,9 @@
+/build/
+/out/
+/tools/
+/CMakeUserPresets.json
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
+

@@ -1,0 +1,1744 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+void swvd_show(HWND owner);
+#include <windowsx.h>
+#include <shellapi.h>
+#include <objbase.h>
+#include <commctrl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#ifdef SWV_SEARCH_FALLBACK
+#include "search_fallback.h"
+#else
+#include "goose_search.h"
+#endif
+#include "resource.h"
+#include "ui.h"
+
+typedef struct {
+    COLORREF bg, title, toolbar, field, card, border;
+    COLORREF text, muted, accent, selected, hover;
+} Palette;
+
+static HWND window, address;
+static HWND newSearch;
+static RECT newField;
+static HFONT bodyFont, titleFont, headingFont;
+static HBRUSH fieldBrush;
+static HICON appIcon;
+static Palette c;
+static RECT hit[A_COUNT], field, panel;
+static int dpi = 96;
+static int theme = 0;
+static int provider = 0;
+static int hot = A_NONE, pressed = A_NONE;
+static BOOL settings = FALSE, performancePage=FALSE, experimental=FALSE;
+static DWORD tuning[P_COUNT]={0,1,0,1,0,0,0};
+static const DWORD choices[P_COUNT]={3,2,3,2,3,2,2};
+static const wchar_t *keys[P_COUNT]={L"Prewarm",L"InactiveMode",L"RecentTabs",
+    L"LowMemory",L"RendererHint",L"DisableTranslate",L"DisableHints"};
+static const wchar_t *labels[P_COUNT]={L"Startup",L"Background tabs",L"Recent tabs kept",
+    L"Inactive memory target",L"Renderer limit",L"Translate",L"Optimization hints"};
+static const wchar_t *values[P_COUNT][3]={
+    {L"On demand",L"Warm engine",L"One spare"},
+    {L"Keep running",L"Suspend",NULL},
+    {L"None",L"One",L"Three"},
+    {L"Normal",L"Low"},
+    {L"Automatic",L"2 requested",L"4 requested"},
+    {L"Default",L"Disable"},
+    {L"Default",L"Disable"}
+};
+static wchar_t folder[4096];
+
+#define MAX_TABS 128
+#define TAB_PICK 1000
+#define TAB_CLOSE 2000
+
+typedef struct {
+    int id;
+    wchar_t title[128];
+    BOOL blank,busy,muted,pinned;
+    HICON icon;
+} TabModel;
+
+static TabModel tabs[MAX_TABS];
+static RECT tabRect[MAX_TABS];
+static RECT tabCloseRect[MAX_TABS];
+
+static int tabCount=1;
+static int activeTab=0;
+static int firstTab=0;
+static int nextTabId=2;
+static BOOL privateWindow,full;
+static int scrollSettings,scrollMax;
+static int S(int n);
+static RECT R(int,int,int,int);
+static void quick_layout(void){
+    if(privateWindow)return;
+    int w=(newField.right-newField.left-S(16))/3;
+    for(int i=0;i<6;i++)if(*view_quick(i,FALSE))
+        hit[A_LINK0+i]=R(newField.left+(i%3)*(w+S(8)),newField.bottom+S(52+46*(i/3)),w,S(38));
+}
+static WINDOWPLACEMENT placement={sizeof(WINDOWPLACEMENT)};
+static LONG_PTR oldStyle;
+static int dragging=-1;
+static POINT dragStart;
+BOOL swv_private(void){return privateWindow;}
+static BOOL gooseReady=FALSE;
+
+static void tab_select(int index);
+static void tab_remove(int index);
+static int tab_add_model(void);
+
+static int S(int n) {
+    return MulDiv(n, dpi, 96);
+}
+
+static RECT R(int x, int y, int w, int h) {
+    RECT r = { x, y, x + w, y + h };
+    return r;
+}
+
+// SWV_GAMING_V2
+static DWORD swvMode = 4;
+
+DWORD swv_mode_flags(void) {
+    return swvMode;
+}
+
+static void swv_save_modes(void) {
+    if(privateWindow)return;
+    RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Search WV",
+        L"PerformanceModesV2",
+        REG_DWORD,
+        &swvMode,
+        sizeof(swvMode)
+    );
+}
+
+static void load_preferences(void) {
+    DWORD swvValue=0, swvBytes=sizeof(DWORD);
+
+    if(RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Search WV",
+        L"PerformanceModesV2",
+        RRF_RT_REG_DWORD,
+        NULL,
+        &swvValue,
+        &swvBytes
+    )==ERROR_SUCCESS) {
+        swvMode=swvValue&7u;
+    }
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Search WV",
+        0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return;
+
+    DWORD value = 0, bytes = sizeof(value);
+
+    if (RegQueryValueExW(key, L"Theme", NULL, NULL,
+        (BYTE*)&value, &bytes) == ERROR_SUCCESS && value <= 2)
+        theme = value;
+
+    value = 0;
+    bytes = sizeof(value);
+
+    if (RegQueryValueExW(key, L"SearchEngine", NULL, NULL,
+        (BYTE*)&value, &bytes) == ERROR_SUCCESS && value <= 1)
+        provider = value;
+
+    for(int i=0;i<P_COUNT;i++) {
+        DWORD v=0,n=sizeof(v);
+        if(RegGetValueW(key,NULL,keys[i],RRF_RT_REG_DWORD,NULL,&v,&n)==ERROR_SUCCESS &&
+           v<choices[i])tuning[i]=v;
+    }
+    bytes = sizeof(folder);
+    DWORD type = 0;
+
+    if (RegQueryValueExW(key, L"DownloadFolder", NULL, &type,
+        (BYTE*)folder, &bytes) != ERROR_SUCCESS || type != REG_SZ)
+        folder[0] = 0;
+
+    folder[4095] = 0;
+    RegCloseKey(key);
+}
+
+static void save_preferences(void) {
+    if(privateWindow)return;
+    HKEY key;
+
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Search WV",
+        0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) != ERROR_SUCCESS)
+        return;
+
+    for(int i=0;i<P_COUNT;i++)
+        RegSetValueExW(key,keys[i],0,REG_DWORD,(BYTE*)&tuning[i],sizeof(DWORD));
+    DWORD a = theme, b = provider;
+
+    RegSetValueExW(key, L"Theme", 0, REG_DWORD,
+        (BYTE*)&a, sizeof(a));
+
+    RegSetValueExW(key, L"SearchEngine", 0, REG_DWORD,
+        (BYTE*)&b, sizeof(b));
+
+    RegSetValueExW(key, L"DownloadFolder", 0, REG_SZ,
+        (BYTE*)folder, (DWORD)((wcslen(folder) + 1) * sizeof(wchar_t)));
+
+    RegCloseKey(key);
+}
+
+static BOOL is_dark(void) {
+    if (theme == 1) return FALSE;
+    if (theme == 2) return TRUE;
+
+    DWORD light = 1, size = sizeof(light);
+
+    RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &size);
+
+    return !light;
+}
+
+static void apply_theme(void) {
+    if (is_dark()) {
+        c = (Palette){
+            RGB(12,17,20), RGB(12,17,20), RGB(17,25,28),
+            RGB(25,34,38), RGB(20,29,33), RGB(39,49,54),
+            RGB(220,230,232), RGB(133,151,156), RGB(134,187,175),
+            RGB(31,57,54), RGB(36,48,53)
+        };
+    } else {
+        c = (Palette){
+            RGB(245,247,248), RGB(250,252,252), RGB(240,244,245),
+            RGB(255,255,255), RGB(255,255,255), RGB(216,224,226),
+            RGB(27,39,43), RGB(100,117,123), RGB(35,117,102),
+            RGB(218,239,232), RGB(225,234,236)
+        };
+    }
+
+    if (fieldBrush) DeleteObject(fieldBrush);
+    fieldBrush = CreateSolidBrush(c.field);
+
+    if (window) InvalidateRect(window, NULL, FALSE);
+    if (address) InvalidateRect(address, NULL, TRUE);
+    if (newSearch) InvalidateRect(newSearch,NULL,TRUE);
+}
+
+static void fonts(void) {
+    if (bodyFont) DeleteObject(bodyFont);
+    if (titleFont) DeleteObject(titleFont);
+    if (headingFont) DeleteObject(headingFont);
+
+    bodyFont = CreateFontW(-S(14), 0,0,0,FW_NORMAL,
+        0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+
+    titleFont = CreateFontW(-S(15), 0,0,0,FW_SEMIBOLD,
+        0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+
+    headingFont = CreateFontW(-S(27), 0,0,0,FW_SEMIBOLD,
+        0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+
+    if (address) SendMessageW(address, WM_SETFONT, (WPARAM)bodyFont, TRUE);
+    if (newSearch) SendMessageW(newSearch,WM_SETFONT,(WPARAM)bodyFont,TRUE);
+}
+
+static void fill(HDC dc, RECT r, COLORREF color) {
+    if(!RectVisible(dc,&r))return;
+    SetDCBrushColor(dc,color);
+    FillRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));
+}
+
+static void rounded(HDC dc, RECT r, COLORREF bg, COLORREF edge, int radius) {
+    if(!RectVisible(dc,&r))return;
+    HBRUSH b=(HBRUSH)GetStockObject(DC_BRUSH);
+    HPEN p=(HPEN)GetStockObject(DC_PEN);
+    SetDCBrushColor(dc,bg);
+    SetDCPenColor(dc,edge);
+    HGDIOBJ oldB = SelectObject(dc, b);
+    HGDIOBJ oldP = SelectObject(dc, p);
+
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, S(radius), S(radius));
+
+    SelectObject(dc, oldB);
+    SelectObject(dc, oldP);
+
+}
+
+static void text(HDC dc, RECT r, const wchar_t *value,
+    HFONT font, COLORREF color, UINT align) {
+
+    if(!RectVisible(dc,&r))return;
+    HGDIOBJ old = SelectObject(dc, font);
+    SetTextColor(dc, color);
+    SetBkMode(dc, TRANSPARENT);
+
+    DrawTextW(dc, value, -1, &r,
+        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
+        DT_END_ELLIPSIS | align);
+
+    SelectObject(dc, old);
+}
+
+static void cue(void) {
+    if (address) SendMessageW(address, EM_SETCUEBANNER, TRUE,
+        (LPARAM)(provider ? L"Search DuckDuckGo or enter a URL" :
+                          L"Search Google or enter a URL"));
+
+    if(newSearch)
+        SendMessageW(newSearch,EM_SETCUEBANNER,TRUE,
+            (LPARAM)(provider?L"Search with DuckDuckGo":L"Search with Google"));
+}
+
+static void layout_tabs(int width) {
+    ZeroMemory(tabRect,sizeof(tabRect));
+    ZeroMemory(tabCloseRect,sizeof(tabCloseRect));
+
+    int left=S(153);
+    int available=width-S(138)-S(44)-left-S(34);
+
+    if(available<S(65))available=S(65);
+
+    int slots=available/S(95);
+    if(slots<1)slots=1;
+    if(slots>tabCount)slots=tabCount;
+
+    if(activeTab<firstTab)firstTab=activeTab;
+    if(activeTab>=firstTab+slots)
+        firstTab=activeTab-slots+1;
+
+    if(firstTab>tabCount-slots)firstTab=tabCount-slots;
+    if(firstTab<0)firstTab=0;
+
+    int tabWidth=available/slots;
+    if(tabWidth>S(190))tabWidth=S(190);
+
+    int x=left;
+
+    for(int i=firstTab;i<tabCount && i<firstTab+slots;++i) {
+        tabRect[i]=R(x,S(4),tabWidth-S(3),S(29));
+        tabCloseRect[i]=R(x+tabWidth-S(30),S(8),S(23),S(21));
+
+        x+=tabWidth;
+    }
+
+    hit[A_NEW_TAB]=R(x+S(3),S(4),S(30),S(29));
+}
+
+static void layout(void) {
+    if (!window || IsIconic(window)) return;
+
+    RECT r;
+    GetClientRect(window, &r);
+    int w = r.right;
+    int h = r.bottom;
+
+    ZeroMemory(hit, sizeof(hit));
+    if(full){
+        ZeroMemory(tabRect,sizeof(tabRect)); ZeroMemory(tabCloseRect,sizeof(tabCloseRect));
+        if(address)ShowWindow(address,SW_HIDE);
+        BOOL blank=tabs[activeTab].blank;
+        if(newSearch){
+            int width=w-S(80);if(width>S(580))width=S(580);
+            newField=R((w-width)/2,h/3+S(55),width,S(49));
+            MoveWindow(newSearch,newField.left+S(45),newField.top+S(13),width-S(60),S(26),TRUE);
+            ShowWindow(newSearch,blank?SW_SHOW:SW_HIDE);
+        }
+        if(blank)quick_layout();
+        view_resize(r);
+        view_visible(!blank);
+        return;
+    }
+    layout_tabs(w);
+
+    for (int i = 0; i < 3; ++i)
+        hit[A_MINIMIZE + i] =
+            R(w - S(138) + i*S(46), 0, S(46), S(36));
+
+    hit[A_BACK] = R(S(8), S(43), S(37), S(35));
+    hit[A_FORWARD] = R(S(45), S(43), S(37), S(35));
+    hit[A_RELOAD] = R(S(82), S(43), S(37), S(35));
+    hit[A_HOME] = R(S(119), S(43), S(37), S(35));
+
+    hit[A_DOWNLOAD] = R(w-S(86), S(43), S(37), S(35));
+    hit[A_SETTINGS] = R(w-S(43), S(43), S(37), S(35));
+
+    hit[A_MENU]=R(w-S(127),S(43),S(37),S(35));
+    field = R(S(168), S(43), w-S(303), S(35));
+    hit[A_INFO]=R(field.left,field.top,S(36),S(35));
+
+    if (address) {
+        MoveWindow(address,
+            field.left+S(37), field.top+S(7),
+            field.right-field.left-S(49), S(23), TRUE);
+
+        ShowWindow(address, settings ? SW_HIDE : SW_SHOW);
+    }
+
+    if (settings) {
+        scrollMax=S(performancePage?618:658)-h;
+        if(scrollMax<0)scrollMax=0;
+        if(scrollSettings>scrollMax)scrollSettings=scrollMax;
+        int width = w-S(48);
+        if (width > S(850)) width = S(850);
+
+        int x = (w-width)/2;
+        panel = R(x, S(103), width, S(400));
+
+        int inner = width-S(32);
+        int bw = (inner-S(16))/3;
+
+        hit[A_PERF]=R(x+width-S(184),S(108),S(184),S(38));
+        if(performancePage) {
+
+            hit[A_ADAPTIVE]=R(
+                x,
+                S(154+(experimental?P_COUNT:P_LIMIT)*47+2),
+                width,
+                S(39)
+            );
+
+            for(int i=0;i<(experimental?P_COUNT:P_LIMIT);i++)
+                hit[A_P0+i]=R(x,S(154+i*47),width,S(41));
+        } else {
+        hit[A_SYSTEM] = R(x+S(16), S(198), bw, S(57));
+        hit[A_LIGHT] = R(x+S(24)+bw, S(198), bw, S(57));
+        hit[A_DARK] = R(x+S(32)+bw*2, S(198), bw, S(57));
+
+        int half = (inner-S(8))/2;
+
+        hit[A_GOOGLE] = R(x+S(16), S(307), half, S(42));
+        hit[A_DDG] = R(x+S(24)+half, S(307), half, S(42));
+
+        hit[A_FOLDER] = R(x+width-S(170), S(407), S(154), S(36));
+        hit[A_RESET] = R(x+width-S(170), S(450), S(154), S(30));
+        hit[A_ACCOUNTS]=R(x,S(510),width,S(46));
+
+        {
+            int swvButton=(width-S(16))/3;
+
+            hit[A_SWV_EXPERIMENTS]=
+                R(x,S(564),swvButton,S(40));
+
+            hit[A_SWV_GAME]=
+                R(x+swvButton+S(8),S(564),swvButton,S(40));
+
+            hit[A_SWV_SCROLL]=
+                R(x+2*(swvButton+S(8)),S(564),swvButton,S(40));
+        }
+        }
+    }
+
+    BOOL newPage=!settings && tabs[activeTab].blank;
+
+    int searchWidth=w-S(80);
+    if(searchWidth>S(580))searchWidth=S(580);
+
+    int searchY=h/3+S(55);
+
+    if(searchY<S(230))searchY=S(230);
+    if(searchY>h-S(199))searchY=h-S(199);
+
+    newField=R((w-searchWidth)/2,searchY,searchWidth,S(49));
+
+    if(newSearch) {
+        MoveWindow(newSearch,
+            newField.left+S(45),
+            newField.top+S(13),
+            searchWidth-S(60),
+            S(26),TRUE);
+
+        ShowWindow(newSearch,newPage?SW_SHOW:SW_HIDE);
+    }
+
+    if(newPage)quick_layout();
+    RECT content = {0, S(86), w, h};
+    view_resize(content);
+    view_visible(!settings && !newPage && !IsIconic(window));
+}
+
+static void icon_button(HDC dc, int action, int icon) {
+    RECT r = hit[action];
+    if(!RectVisible(dc,&r))return;
+
+    if (hot == action || (settings && action == A_SETTINGS)) {
+        COLORREF bg = action == A_CLOSE ? RGB(183,45,55) : c.hover;
+        rounded(dc, r, bg, bg, 8);
+    }
+
+    COLORREF color = hot == A_CLOSE && action == A_CLOSE
+        ? RGB(255,255,255) : c.text;
+
+    int size = S(action >= A_MINIMIZE && action <= A_CLOSE ? 16 : 19);
+
+    svg_draw(dc, icon,
+        r.left+(r.right-r.left-size)/2,
+        r.top+(r.bottom-r.top-size)/2, size, color);
+}
+
+static void option(HDC dc, int action, int icon,
+    const wchar_t *label, BOOL selected) {
+
+    RECT r = hit[action];
+    COLORREF bg = selected ? c.selected :
+        (hot == action ? c.hover : c.card);
+
+    rounded(dc, r, bg, selected ? c.accent : c.border, 12);
+
+    if (icon >= 0) {
+        svg_draw(dc, icon, r.left+S(13),
+            r.top+(r.bottom-r.top-S(20))/2, S(20),
+            selected ? c.accent : c.muted);
+
+        r.left += S(43);
+    } else {
+        r.left += S(12);
+    }
+
+    r.right -= S(15);
+
+    text(dc, r, label, titleFont,
+        selected ? c.accent : c.text, DT_LEFT);
+
+    if (selected)
+        svg_draw(dc, SVG_CHECK, r.right-S(14),
+            r.top+(r.bottom-r.top-S(15))/2, S(15), c.accent);
+}
+
+static void paint_settings(HDC dc) {
+    int x = panel.left, w = panel.right-panel.left;
+
+    RECT nav=hit[A_PERF];
+    rounded(dc,nav,hot==A_PERF?c.hover:c.selected,c.border,10);
+    svg_draw(dc,performancePage?SVG_BACK:SVG_SETTINGS,nav.left+S(12),nav.top+S(10),S(18),c.accent);
+    nav.left+=S(24);
+    text(dc,nav,performancePage?L"General":L"Performance",titleFont,c.text,DT_CENTER);
+    if(performancePage) {
+        text(dc,R(x,S(109),w-S(202),S(38)),L"Performance",headingFont,c.text,DT_LEFT);
+        int count=experimental?P_COUNT:P_LIMIT;
+        for(int i=0;i<count;i++) {
+            RECT row=hit[A_P0+i];
+            if(!RectVisible(dc,&row))continue;
+            rounded(dc,row,hot==A_P0+i?c.hover:c.card,c.border,10);
+            svg_draw(dc,i==P_START?SVG_HOME:i==P_IDLE?SVG_RELOAD:SVG_SYSTEM,
+                     row.left+S(14),row.top+S(11),S(18),c.muted);
+            svg_draw(dc,SVG_FORWARD,row.right-S(30),row.top+S(12),S(16),c.accent);
+            RECT name=row;
+            name.left+=S(44);
+            name.right-=S(218);
+            text(dc,name,labels[i],titleFont,c.text,DT_LEFT);
+            row.left=row.right-S(210);
+            row.right-=S(42);
+            text(dc,row,values[i][tuning[i]],titleFont,c.accent,DT_RIGHT);
+        }
+        int y=154+count*47;
+
+        option(
+            dc,A_ADAPTIVE,SVG_SYSTEM,
+            L"Adaptive performance",
+            swv_perf_enabled()
+        );
+
+        text(
+            dc,R(x,S(y+46),w,S(23)),
+            swv_perf_status(),
+            bodyFont,c.accent,DT_LEFT
+        );
+
+        text(
+            dc,R(x,S(y+70),w,S(23)),
+            swv_perf_stats(),
+            bodyFont,c.text,DT_LEFT
+        );
+
+        text(
+            dc,R(x,S(y+94),w,S(23)),
+            L"Automatic Minecraft detection, low RAM and battery saving.",
+            bodyFont,c.muted,DT_LEFT
+        );
+
+        return;
+    }
+    text(dc, R(x,S(111),w-S(202),S(35)),
+        L"Settings", headingFont, c.text, DT_LEFT);
+
+    rounded(dc, R(x,S(158),w,S(113)),
+        c.card,c.border,14);
+
+    text(dc, R(x+S(16),S(164),w-S(32),S(29)),
+        L"Appearance", titleFont,c.text,DT_LEFT);
+
+    option(dc,A_SYSTEM,SVG_SYSTEM,L"System",theme==0);
+    option(dc,A_LIGHT,SVG_LIGHT,L"Light",theme==1);
+    option(dc,A_DARK,SVG_DARK,L"Dark",theme==2);
+
+    rounded(dc,R(x,S(281),w,S(83)),c.card,c.border,14);
+
+    text(dc,R(x+S(16),S(282),w-S(32),S(23)),
+        L"Search engine",titleFont,c.text,DT_LEFT);
+
+    option(dc,A_GOOGLE,-1,L"Google",provider==0);
+    option(dc,A_DDG,-1,L"DuckDuckGo",provider==1);
+
+    rounded(dc,R(x,S(375),w,S(123)),c.card,c.border,14);
+
+    text(dc,R(x+S(16),S(382),w-S(32),S(28)),
+        L"Downloads",titleFont,c.text,DT_LEFT);
+
+    svg_draw(dc,SVG_FOLDER,x+S(16),S(421),S(20),c.accent);
+
+    text(dc,R(x+S(45),S(411),w-S(230),S(38)),
+        folder[0] ? folder : L"Temporary session folder",
+        bodyFont,c.text,DT_LEFT);
+
+    text(dc,R(x+S(16),S(452),w-S(210),S(28)),
+        folder[0] ? L"Files are retained in your chosen folder." :
+                    L"Temporary downloads are removed after the session.",
+        bodyFont,c.muted,DT_LEFT);
+
+    rounded(dc,hit[A_FOLDER],
+        hot==A_FOLDER?c.hover:c.selected,c.border,10);
+
+    text(dc,hit[A_FOLDER],L"Choose folder",titleFont,c.text,DT_CENTER);
+
+    text(dc,hit[A_RESET],L"Use temporary folder",
+        bodyFont,hot==A_RESET?c.text:c.muted,DT_CENTER);
+
+    rounded(dc,hit[A_ACCOUNTS],
+        hot==A_ACCOUNTS?c.hover:c.card,c.border,12);
+
+    svg_draw(dc,SVG_SETTINGS,x+S(15),S(523),S(20),c.accent);
+
+    text(dc,R(x+S(45),S(510),w-S(90),S(46)),
+        L"Passwords & accounts",titleFont,c.text,DT_LEFT);
+
+    svg_draw(dc,SVG_FORWARD,x+w-S(35),S(523),S(20),c.muted);
+
+    option(dc,A_SWV_EXPERIMENTS,SVG_SETTINGS,
+            L"Experiments",(swvMode&1)!=0);
+
+    option(dc,A_SWV_GAME,SVG_SYSTEM,
+            L"Minecraft",(swvMode&2)!=0);
+
+    option(dc,A_SWV_SCROLL,SVG_FORWARD,
+            L"Smooth scroll",(swvMode&4)!=0);
+
+    text(dc,R(x,S(611),w,S(24)),
+        L"Restart Search WV to apply WebView2 performance changes.",
+        bodyFont,c.muted,DT_LEFT);
+}
+
+static void paint_tabs(HDC dc) {
+    for(int i=0;i<tabCount;++i) {
+        RECT r=tabRect[i];
+
+        if(IsRectEmpty(&r)||!RectVisible(dc,&r))continue;
+
+        BOOL selected=i==activeTab;
+        BOOL hovered=hot==TAB_PICK+i || hot==TAB_CLOSE+i;
+
+        if(selected||hovered)
+            rounded(dc,r,selected?c.field:c.hover,
+                selected?c.border:c.hover,9);
+
+        RECT label=r;
+        label.left+=S(10);
+        if(tabs[i].icon){
+            DrawIconEx(dc,label.left,r.top+S(6),tabs[i].icon,S(16),S(16),0,NULL,DI_NORMAL);
+            label.left+=S(20);
+        }
+        if(tabs[i].pinned){
+            text(dc,R(label.left,r.top,S(14),S(28)),L"\x2605",bodyFont,c.accent,DT_CENTER);
+            label.left+=S(16);
+        }
+        if(tabs[i].muted){
+            text(dc,R(label.left,r.top,S(18),S(28)),L"M",bodyFont,c.accent,DT_CENTER);
+            label.left+=S(18);
+        }
+        if(tabs[i].busy)fill(dc,R(r.left+S(5),r.bottom-S(3),r.right-r.left-S(10),S(2)),c.accent);
+        label.right-=S(27);
+
+        text(dc,label,
+            tabs[i].title[0]?tabs[i].title:L"New tab",
+            bodyFont,selected?c.text:c.muted,DT_LEFT);
+
+        RECT close=tabCloseRect[i];
+
+        if(hot==TAB_CLOSE+i)
+            rounded(dc,close,c.hover,c.hover,6);
+
+        svg_draw(dc,SVG_CLOSE,
+            close.left+(close.right-close.left-S(13))/2,
+            close.top+(close.bottom-close.top-S(13))/2,
+            S(13),c.muted);
+    }
+
+    icon_button(dc,A_NEW_TAB,SVG_PLUS);
+}
+
+static void paint_new_tab(HDC dc) {
+    RECT r;
+    GetClientRect(window,&r);
+
+    for(int i=0;i<6;i++){
+        RECT tile=hit[A_LINK0+i];
+        if(IsRectEmpty(&tile))continue;
+        rounded(dc,tile,hot==A_LINK0+i?c.hover:c.card,c.border,10);
+        InflateRect(&tile,-S(9),0);text(dc,tile,view_quick(i,TRUE),bodyFont,c.text,DT_CENTER);
+    }
+    int middle=r.right/2;
+    int y=newField.top;
+
+    if(!svg_logo(dc,middle-S(32),y-S(132),S(64))&&appIcon)
+        DrawIconEx(dc,middle-S(32),y-S(132),appIcon,
+            S(64),S(64),0,NULL,DI_NORMAL);
+
+    text(dc,R(0,y-S(62),r.right,S(48)),
+        privateWindow?L"Private window":L"Search WV",headingFont,c.text,DT_CENTER);
+
+    rounded(dc,newField,c.field,c.border,24);
+
+    svg_draw(dc,SVG_SEARCH,newField.left+S(15),
+        newField.top+S(15),S(20),c.accent);
+
+    text(dc,R(0,newField.bottom+S(12),r.right,S(25)),
+        provider?L"DuckDuckGo":L"Google",
+        bodyFont,c.muted,DT_CENTER);
+}
+
+static void paint(HWND hwnd, HDC dc) {
+    RECT r;
+    GetClientRect(hwnd,&r);
+
+    fill(dc,r,c.bg);
+    if(full){if(tabs[activeTab].blank)paint_new_tab(dc);return;}
+    fill(dc,R(0,0,r.right,S(36)),c.title);
+    fill(dc,R(0,S(36),r.right,S(50)),c.toolbar);
+
+    fill(dc,R(0,S(35),r.right,1),c.border);
+    fill(dc,R(0,S(85),r.right,1),c.border);
+
+    if (!svg_logo(dc,S(12),S(7),S(22)) && appIcon)
+        DrawIconEx(dc,S(12),S(7),appIcon,S(22),S(22),0,NULL,DI_NORMAL);
+
+    text(dc,R(S(43),0,S(105),S(36)),
+        privateWindow?L"Private":L"Search WV",titleFont,c.text,DT_LEFT);
+
+    paint_tabs(dc);
+
+    icon_button(dc,A_MINIMIZE,SVG_MINIMIZE);
+    icon_button(dc,A_MAXIMIZE,IsZoomed(hwnd)?SVG_RESTORE:SVG_MAXIMIZE);
+    icon_button(dc,A_CLOSE,SVG_CLOSE);
+
+        icon_button(dc,A_BACK,SVG_BACK);
+        icon_button(dc,A_FORWARD,SVG_FORWARD);
+    icon_button(dc,A_RELOAD,tabs[activeTab].busy?SVG_CLOSE:SVG_RELOAD);
+    if(hot==A_MENU)rounded(dc,hit[A_MENU],c.hover,c.hover,8);
+    text(dc,hit[A_MENU],L"\x22EF",titleFont,c.text,DT_CENTER);
+    icon_button(dc,A_HOME,SVG_HOME);
+    icon_button(dc,A_DOWNLOAD,SVG_DOWNLOAD);
+    icon_button(dc,A_SETTINGS,SVG_SETTINGS);
+
+    rounded(dc,field,c.field,c.border,18);
+    if(!settings&&!tabs[activeTab].blank)text(dc,hit[A_INFO],L"\x24D8",bodyFont,c.accent,DT_CENTER);
+    else svg_draw(dc,SVG_SEARCH,field.left+S(11),field.top+S(8),S(18),c.muted);
+
+    RECT viewport={0,S(86),r.right,r.bottom};
+    BOOL paintContent=RectVisible(dc,&viewport);
+    if (settings) {
+        RECT label = field;
+        label.left += S(37);
+        text(dc,label,L"Settings",bodyFont,c.muted,DT_LEFT);
+        if(paintContent){
+            int saved=SaveDC(dc);
+            IntersectClipRect(dc,0,S(86),r.right,r.bottom);
+            SetViewportOrgEx(dc,0,-scrollSettings,NULL);
+            paint_settings(dc);RestoreDC(dc,saved);
+            if(scrollMax){
+                int height=r.bottom-S(86),thumb=MulDiv(height,height,height+scrollMax);
+                fill(dc,R(r.right-S(8),S(86)+MulDiv(scrollSettings,height-thumb,scrollMax),S(4),thumb),c.accent);
+            }
+        }
+    } else if(paintContent&&tabs[activeTab].blank) {
+        paint_new_tab(dc);
+    }
+}
+
+static void open_page(const wchar_t *url) {
+    BOOL blank=!wcscmp(url,L"about:blank");
+    if(blank) {
+        SetWindowTextW(address,L"");
+        if(newSearch)SetWindowTextW(newSearch,L"");
+        browser_tab_title(tabs[activeTab].id,L"New tab");
+    }
+    if(tabs[activeTab].blank!=blank) {
+        tabs[activeTab].blank=blank;
+        layout();
+        InvalidateRect(window,NULL,FALSE);
+    }
+    view_navigate(url);
+    if(blank)SetFocus(newSearch?newSearch:address);
+}
+
+static void navigate(void) {
+    wchar_t input[8192];
+    GetWindowTextW(address,input,8192);
+
+    wchar_t *q = input;
+    while (*q == L' ' || *q == L'\t') ++q;
+
+    size_t length=wcslen(q);
+    while(length&&(q[length-1]==L' '||q[length-1]==L'\t'))q[--length]=0;
+    if (!*q) return;
+
+    if (!_wcsnicmp(q,L"https://",8) ||
+        !_wcsnicmp(q,L"http://",7) ||
+        !wcscmp(q,L"about:blank")) {
+
+        open_page(q);
+        view_focus();
+        return;
+    }
+
+    if (!wcschr(q,L' ') && !wcschr(q,L'\t')) {
+        size_t n=wcscspn(q,L"/?#");
+        const wchar_t *colon=wmemchr(q,L':',n);
+        size_t host=colon?(size_t)(colon-q):n;
+        BOOL local=(host==9&&!_wcsnicmp(q,L"localhost",9))||
+                   (host==9&&!_wcsnicmp(q,L"127.0.0.1",9));
+        BOOL port=!colon;
+        if(colon&&colon+1<q+n&&q+n-colon<=6){
+            unsigned value=0;port=TRUE;
+            for(const wchar_t *v=colon+1;v<q+n;v++){
+                if(*v<L'0'||*v>L'9'){port=FALSE;break;}
+                value=10*value+(unsigned)(*v-L'0');
+            }
+            if(!value||value>65535)port=FALSE;
+        }
+        if(port&&host&&!wmemchr(q,L'@',n)&&(local||wmemchr(q,L'.',host))){
+            wchar_t url[8200];
+            swprintf_s(url,8200,local?L"http://%ls":L"https://%ls",q);
+            open_page(url);view_focus();return;
+        }
+    }
+
+    if(!gooseReady) {
+        goose_init(0,NULL);
+        gooseReady=TRUE;
+    }
+    int64_t baseLength = 0;
+    const uint8_t *base = qs_search_base(provider, &baseLength);
+
+    if (!base || baseLength < 1 || baseLength > 256) return;
+
+    int bytes = WideCharToMultiByte(CP_UTF8,0,q,-1,NULL,0,NULL,NULL);
+    if (bytes <= 0) return;
+
+    char *encoded = malloc((size_t)bytes);
+    wchar_t *url = malloc(((size_t)bytes*3+(size_t)baseLength+1)*sizeof(wchar_t));
+
+    if (!encoded || !url) {
+        free(encoded); free(url);
+        return;
+    }
+
+    WideCharToMultiByte(CP_UTF8,0,q,-1,encoded,bytes,NULL,NULL);
+
+    size_t p = 0;
+
+    for (int64_t i=0;i<baseLength;++i)
+        url[p++] = base[i];
+
+    static const wchar_t hex[] = L"0123456789ABCDEF";
+
+    for (int i=0;i<bytes-1;++i) {
+        unsigned char b = (unsigned char)encoded[i];
+
+        if ((b>='a'&&b<='z')||(b>='A'&&b<='Z')||
+            (b>='0'&&b<='9')||b=='-'||b=='_'||b=='.'||b=='~')
+            url[p++] = b;
+        else {
+            url[p++]=L'%';
+            url[p++]=hex[b>>4];
+            url[p++]=hex[b&15];
+        }
+    }
+
+    url[p]=0;
+    open_page(url);
+    view_focus();
+
+    free(url);
+    free(encoded);
+}
+
+void browser_source(const wchar_t *url) {
+    if (address && url && GetFocus()!=address)
+        SetWindowTextW(address,url);
+}
+
+static void toggle_settings(BOOL on) {
+    scrollSettings=0;
+    settings = on;
+    performancePage=FALSE;
+    hot = A_NONE;
+    layout();
+
+
+    if (!on) view_focus();
+    else SetFocus(window);
+
+    InvalidateRect(window,NULL,FALSE);
+}
+
+static void toggle_full(void) {
+    if(!full){
+        if(settings)toggle_settings(FALSE);
+        MONITORINFO m={sizeof(m)};
+        if(!GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&m))return;
+        GetWindowPlacement(window,&placement);
+        oldStyle=GetWindowLongPtrW(window,GWL_STYLE);
+        if(IsZoomed(window))ShowWindow(window,SW_RESTORE);
+        full=TRUE;
+        SetWindowLongPtrW(window,GWL_STYLE,oldStyle&~(WS_THICKFRAME|WS_MAXIMIZE|WS_MINIMIZE));
+        RECT r=m.rcMonitor;
+        SetWindowPos(window,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_FRAMECHANGED);
+    }else{
+        full=FALSE;
+        SetWindowLongPtrW(window,GWL_STYLE,oldStyle);
+        SetWindowPlacement(window,&placement);
+        SetWindowPos(window,NULL,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER);
+    }
+    layout();InvalidateRect(window,NULL,FALSE);
+    if(tabs[activeTab].blank&&newSearch)SetFocus(newSearch);else view_focus();
+}
+static int index_for(int id){
+    for(int i=0;i<tabCount;++i)if(tabs[i].id==id)return i;
+    return -1;
+}
+void browser_indicator(int id,BOOL busy){
+    int i=index_for(id);if(i<0)return;
+    tabs[i].busy=busy;InvalidateRect(window,&tabRect[i],FALSE);
+    if(i==activeTab)InvalidateRect(window,&hit[A_RELOAD],FALSE);
+}
+void browser_icon(int id,HICON icon){
+    int i=index_for(id);
+    if(i<0){if(icon)DestroyIcon(icon);return;}
+    if(tabs[i].icon)DestroyIcon(tabs[i].icon);
+    tabs[i].icon=icon;InvalidateRect(window,&tabRect[i],FALSE);
+}
+void browser_muted(int id,BOOL muted){
+    int i=index_for(id);if(i<0)return;
+    tabs[i].muted=muted;InvalidateRect(window,&tabRect[i],FALSE);
+}
+static void tab_select(int index) {
+    if(full)toggle_full();
+    if(index<0||index>=tabCount)return;
+
+    activeTab=index;
+
+    settings=FALSE;
+    hot=A_NONE;
+    if(newSearch)SetWindowTextW(newSearch,L"");
+    SetFocus(window);
+    SetWindowTextW(address,L"");
+
+    view_select_tab(tabs[index].id);
+    layout();
+    if(tabs[index].blank)SetFocus(newSearch?newSearch:address);
+    else view_focus();
+    InvalidateRect(window,NULL,FALSE);
+}
+
+static int tab_add_model(void) {
+    if(tabCount>=MAX_TABS){PostMessageW(window,SWV_NOTICE,1,0);return 0;}
+
+    int index=tabCount++;
+    ZeroMemory(&tabs[index],sizeof(TabModel));
+    tabs[index].id=nextTabId++;
+    tabs[index].blank=TRUE;
+    wcscpy_s(tabs[index].title,128,L"New tab");
+
+    tab_select(index);
+
+    return tabs[index].id;
+}
+
+static void tab_remove(int index) {
+    if(index<0||index>=tabCount)return;
+
+    if(tabs[index].pinned&&MessageBoxW(window,L"Close pinned tab?",L"Search WV",MB_YESNO|MB_DEFBUTTON2)!=IDYES)return;
+    if(tabCount==1) {
+        SendMessageW(window,WM_CLOSE,0,0);
+        return;
+    }
+
+    BOOL selected=index==activeTab;
+    int removed=tabs[index].id;
+    view_keep_closed(removed);
+    browser_icon(removed,NULL);
+
+    for(int i=index;i<tabCount-1;++i)
+        tabs[i]=tabs[i+1];
+
+    tabCount--;
+
+    if(index<activeTab)activeTab--;
+    if(activeTab>=tabCount)activeTab=tabCount-1;
+
+    if(selected)tab_select(activeTab);
+    else {
+        RECT r;
+        GetClientRect(window,&r);
+        layout_tabs(r.right);
+        r.bottom=S(36);
+        InvalidateRect(window,&r,FALSE);
+    }
+    view_close_tab(removed);
+}
+
+void browser_tab_source(int id,const wchar_t *url) {
+    if(!url)return;
+
+    for(int i=0;i<tabCount;++i) {
+        if(tabs[i].id!=id)continue;
+
+        BOOL blank=!wcscmp(url,L"about:blank")||!url[0];
+        BOOL changed=tabs[i].blank!=blank;
+
+        tabs[i].blank=blank;
+
+        if(i==activeTab) {
+            if(full&&blank)toggle_full();
+            browser_source(blank?L"":url);
+
+            if(changed) {
+                layout();
+                InvalidateRect(window,NULL,FALSE);
+            }
+        }
+
+        break;
+    }
+}
+
+void browser_tab_title(int id,const wchar_t *title) {
+    if(!title)return;
+
+    for(int i=0;i<tabCount;++i) {
+        if(tabs[i].id==id) {
+            if(!wcscmp(tabs[i].title,title[0]?title:L"New tab"))return;
+            wcsncpy_s(tabs[i].title,128,
+                title[0]?title:L"New tab",_TRUNCATE);
+
+            InvalidateRect(window,&tabRect[i],FALSE);
+            break;
+        }
+    }
+}
+
+int browser_popup(void) {
+    return tab_add_model();
+}
+
+static void preferences_changed(void) {
+    save_preferences();
+    apply_theme();
+    cue();
+    view_preferences(theme,folder);
+    InvalidateRect(window,NULL,FALSE);
+}
+
+void browser_open(const wchar_t *url){
+    int id=tab_add_model();
+    if(!id)return;
+    view_new_tab(id,L"about:blank");open_page(url);view_focus();
+}
+static void action(int a) {
+    if(a>=A_LINK0&&a<=A_LINK5){
+        wchar_t target[8192];
+        wcscpy_s(target,8192,view_quick(a-A_LINK0,FALSE));
+        if(*target){open_page(target);view_focus();}
+        return;
+    }
+    if(full&&(a==A_SETTINGS||a==A_HOME||a==A_FOCUS))toggle_full();
+    if(a==A_FULL){toggle_full();return;}
+    if(a==A_STOP){if(full)toggle_full();else if(tabs[activeTab].busy)view_stop();return;}
+    if(a>=A_MENU&&a<=A_BOOKS){
+        if(a==A_INFO&&(settings||tabs[activeTab].blank)){SetFocus(address);return;}
+        POINT pt={hit[a==A_INFO?A_INFO:A_MENU].left,S(80)};
+        ClientToScreen(window,&pt);view_menu(a,pt);return;
+    }
+
+    if(settings&&performancePage&&a==A_ADAPTIVE) {
+        swv_perf_toggle();
+        hot=A_NONE;
+        layout();
+        InvalidateRect(window,NULL,FALSE);
+        return;
+    }
+
+    if(a==A_PERF)
+        swv_perf_poll(TRUE);
+    if(settings &&
+       a>=A_SWV_EXPERIMENTS &&
+       a<=A_SWV_SCROLL) {
+
+        swvMode ^= 1u << (a-A_SWV_EXPERIMENTS);
+
+        experimental=(swvMode&1)!=0;
+        swv_save_modes();
+
+        hot=A_NONE;
+        layout();
+        InvalidateRect(window,NULL,FALSE);
+        return;
+    }
+    if(settings && a==A_PERF) {
+        scrollSettings=0;performancePage=!performancePage;
+        hot=A_NONE;
+        layout();
+        InvalidateRect(window,NULL,FALSE);
+        return;
+    }
+    if(settings && performancePage && a>=A_P0 && a<A_P0+(experimental?P_COUNT:P_LIMIT)) {
+        int i=a-A_P0;
+        tuning[i]=(tuning[i]+1)%choices[i];
+        save_preferences();
+        InvalidateRect(window,NULL,FALSE);
+        return;
+    }
+    if(a>=TAB_CLOSE && a<TAB_CLOSE+MAX_TABS) {
+        tab_remove(a-TAB_CLOSE);
+        return;
+    }
+
+    if(a>=TAB_PICK && a<TAB_PICK+MAX_TABS) {
+        tab_select(a-TAB_PICK);
+        return;
+    }
+    switch (a) {
+    case A_NEW_TAB: {
+        int id=tab_add_model();
+
+        if(id) {
+            view_new_tab(id,L"about:blank");
+            SetFocus(newSearch?newSearch:address);
+        }
+
+        break;
+    }
+
+    case A_CLOSE_TAB:
+        tab_remove(activeTab);
+        break;
+
+    case A_NEXT_TAB:
+        tab_select((activeTab+1)%tabCount);
+        break;
+
+    case A_PREV_TAB:
+        tab_select((activeTab+tabCount-1)%tabCount);
+        break;
+
+    case A_ACCOUNTS:
+        if(privateWindow){PostMessageW(window,SWV_NOTICE,2,0);break;}
+        accounts_open(window,is_dark());
+        break;
+
+    case A_BACK:
+        if(settings){toggle_settings(FALSE);break;}
+        view_back();
+        break;
+    case A_FORWARD:
+        if(settings) toggle_settings(FALSE);
+        view_forward();
+        break;
+    case A_RELOAD:
+        if(settings) toggle_settings(FALSE);
+        if(tabs[activeTab].busy)view_stop();else view_reload();
+        break;
+    case A_HOME:
+        if(settings)toggle_settings(FALSE);
+        open_page(L"about:blank");
+        break;
+    case A_DOWNLOAD:
+        /* SWVD_TOOLBAR_V1 */
+        swvd_show(GetActiveWindow());
+        break;
+    case A_SETTINGS: toggle_settings(!settings); break;
+    case A_MINIMIZE: ShowWindow(window,SW_MINIMIZE); break;
+    case A_MAXIMIZE:
+        ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);
+        break;
+    case A_CLOSE: SendMessageW(window,WM_CLOSE,0,0); break;
+
+    case A_SYSTEM:
+    case A_LIGHT:
+    case A_DARK:
+        theme=a-A_SYSTEM;
+        preferences_changed();
+        break;
+
+    case A_GOOGLE:
+    case A_DDG:
+        provider=a-A_GOOGLE;
+        preferences_changed();
+        break;
+
+    case A_FOLDER: {
+        wchar_t selected[4096]={0};
+
+        if (view_choose_folder(window,selected,4096)) {
+            wcscpy_s(folder,4096,selected);
+            preferences_changed();
+        }
+        break;
+    }
+
+    case A_RESET:
+        folder[0]=0;
+        preferences_changed();
+        break;
+
+    case A_FOCUS:
+        if(settings) toggle_settings(FALSE);
+        SetFocus(address);
+        SendMessageW(address,EM_SETSEL,0,-1);
+        break;
+    }
+}
+
+static void invalidate_hit(HWND hwnd,int value) {
+    if(settings&&scrollSettings){InvalidateRect(hwnd,NULL,FALSE);return;}
+    if(value>=TAB_CLOSE && value<TAB_CLOSE+MAX_TABS)
+        InvalidateRect(hwnd,&tabRect[value-TAB_CLOSE],FALSE);
+    else if(value>=TAB_PICK && value<TAB_PICK+MAX_TABS)
+        InvalidateRect(hwnd,&tabRect[value-TAB_PICK],FALSE);
+    else if(value>0 && value<A_COUNT)
+        InvalidateRect(hwnd,&hit[value],FALSE);
+}
+
+static int hit_test(POINT p) {
+    for(int i=0;i<tabCount;++i) {
+        if(PtInRect(&tabCloseRect[i],p))return TAB_CLOSE+i;
+        if(PtInRect(&tabRect[i],p))return TAB_PICK+i;
+    }
+    if(settings&&p.y>=S(86)){p.y+=scrollSettings;}
+    for(int i=1;i<A_COUNT;++i)
+        if(PtInRect(&hit[i],p)) return i;
+
+    return A_NONE;
+}
+
+static LRESULT CALLBACK address_proc(
+    HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data
+) {
+    (void)id; (void)data;
+
+    if(msg==WM_KEYDOWN && wp==VK_RETURN) {
+        if(hwnd==newSearch) {
+            wchar_t query[8192]={0};
+            GetWindowTextW(newSearch,query,8192);
+            SetWindowTextW(address,query);
+            SetWindowTextW(newSearch,L"");
+        }
+
+        navigate();
+        return 0;
+    }
+
+    if(msg==WM_CHAR && wp==VK_RETURN) return 0;
+
+    return DefSubclassProc(hwnd,msg,wp,lp);
+}
+
+static int tab_at(POINT pt){
+    for(int i=0;i<tabCount;i++)if(PtInRect(&tabRect[i],pt))return i;
+    return -1;
+}
+void browser_tab_list(POINT pt){
+    HMENU m=CreatePopupMenu();
+    int ids[MAX_TABS],n=tabCount;
+    for(int i=0;i<n;i++){
+        ids[i]=tabs[i].id;
+        wchar_t label[150];swprintf_s(label,150,L"%ls%ls",tabs[i].pinned?L"* ":L"",tabs[i].title);
+        for(wchar_t *p=label;*p;p++)if(*p=='&'||*p<32)*p=' ';
+        AppendMenuW(m,MF_STRING|(i==activeTab?MF_CHECKED:0),1+i,label);
+    }
+    int k=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,window,NULL)-1;
+    DestroyMenu(m);
+    if(k>=0&&k<n)tab_select(index_for(ids[k]));
+}
+static void move_tab(int from,int to){
+    if(from==to||from<0||to<0||from>=tabCount||to>=tabCount)return;
+    if(tabs[from].pinned!=tabs[to].pinned)return;
+    int current=tabs[activeTab].id;
+    TabModel item=tabs[from];
+    if(from<to)memmove(tabs+from,tabs+from+1,(to-from)*sizeof(item));
+    else memmove(tabs+to+1,tabs+to,(from-to)*sizeof(item));
+    tabs[to]=item;activeTab=index_for(current);
+    layout();InvalidateRect(window,NULL,FALSE);
+}
+static void toggle_pin(int i){
+    int dest=0;
+    while(dest<tabCount&&tabs[dest].pinned)++dest;
+    if(tabs[i].pinned)--dest;
+    move_tab(i,dest);
+    tabs[dest].pinned=!tabs[dest].pinned;
+    InvalidateRect(window,NULL,FALSE);
+}
+static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    switch(msg) {
+    case WM_NCCALCSIZE:
+        return 0;
+    case WM_NCPAINT:
+        return 0;
+    case WM_NCACTIVATE:
+        return TRUE;
+
+    case WM_GETMINMAXINFO: {
+        if(full)return DefWindowProcW(hwnd,msg,wp,lp);
+        MINMAXINFO *m=(MINMAXINFO*)lp;
+        MONITORINFO info={sizeof(info)};
+
+        if(GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&info)) {
+            m->ptMaxPosition.x=info.rcWork.left-info.rcMonitor.left;
+            m->ptMaxPosition.y=info.rcWork.top-info.rcMonitor.top;
+            m->ptMaxSize.x=info.rcWork.right-info.rcWork.left;
+            m->ptMaxSize.y=info.rcWork.bottom-info.rcWork.top;
+        }
+
+        m->ptMinTrackSize.x=S(720);
+        m->ptMinTrackSize.y=S(440);
+        return 0;
+    }
+
+    case WM_NCHITTEST: {
+        if(full)return HTCLIENT;
+        POINT p={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd,&p);
+        RECT r;
+        GetClientRect(hwnd,&r);
+
+        if(!IsZoomed(hwnd)) {
+            int b=S(5);
+            BOOL l=p.x<b, rt=p.x>=r.right-b;
+            BOOL t=p.y<b, bt=p.y>=r.bottom-b;
+
+            if(t&&l)return HTTOPLEFT;
+            if(t&&rt)return HTTOPRIGHT;
+            if(bt&&l)return HTBOTTOMLEFT;
+            if(bt&&rt)return HTBOTTOMRIGHT;
+            if(l)return HTLEFT;
+            if(rt)return HTRIGHT;
+            if(t)return HTTOP;
+            if(bt)return HTBOTTOM;
+        }
+
+        if(p.y<S(36)&&p.x<r.right-S(138)&&hit_test(p)==A_NONE)
+            return HTCAPTION;
+
+        return HTCLIENT;
+    }
+
+    case WM_CREATE:
+        window=hwnd;
+        dpi=GetDpiForWindow(hwnd);
+        if(!dpi)dpi=96;
+
+        tabs[0].id=1;
+        tabs[0].blank=TRUE;
+        wcscpy_s(tabs[0].title,128,L"New tab");
+
+        load_preferences();
+        if(privateWindow)folder[0]=0;
+        apply_theme();
+        fonts();
+
+        appIcon=LoadIconW(GetModuleHandleW(NULL),
+            MAKEINTRESOURCEW(IDI_SEARCHWV));
+
+        SendMessageW(hwnd,WM_SETICON,ICON_BIG,(LPARAM)appIcon);
+        SendMessageW(hwnd,WM_SETICON,ICON_SMALL,(LPARAM)appIcon);
+
+        address=CreateWindowExW(0,L"EDIT",L"",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
+            0,0,0,0,hwnd,NULL,GetModuleHandleW(NULL),NULL);
+
+        if(!address)return -1;
+
+        SendMessageW(address,WM_SETFONT,(WPARAM)bodyFont,TRUE);
+        SendMessageW(address,EM_SETLIMITTEXT,8191,0);
+        SetWindowSubclass(address,address_proc,1,0);
+
+        newSearch=CreateWindowExW(0,L"EDIT",L"",
+            WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,
+            0,0,0,0,hwnd,NULL,GetModuleHandleW(NULL),NULL);
+
+        if(newSearch) {
+            SendMessageW(newSearch,WM_SETFONT,(WPARAM)bodyFont,TRUE);
+            SendMessageW(newSearch,EM_SETLIMITTEXT,8191,0);
+            SetWindowSubclass(newSearch,address_proc,2,0);
+        }
+        cue();
+        layout();
+        return 0;
+
+    case WM_ACTIVATE:
+        if(LOWORD(wp)!=WA_INACTIVE&&window){view_refresh_quick();layout();InvalidateRect(hwnd,NULL,FALSE);}
+        view_activation(LOWORD(wp)!=WA_INACTIVE);
+        break;
+    case WM_SIZE:
+        if(wp==SIZE_MINIMIZED){view_visible(FALSE);return 0;}
+        layout();
+        InvalidateRect(hwnd,NULL,FALSE);
+        return 0;
+
+    case WM_DPICHANGED: {
+        dpi=HIWORD(wp);
+        fonts();
+
+        RECT *r=(RECT*)lp;
+        SetWindowPos(hwnd,NULL,r->left,r->top,
+            r->right-r->left,r->bottom-r->top,
+            SWP_NOZORDER|SWP_NOACTIVATE);
+
+        layout();
+        return 0;
+    }
+
+    case WM_SETTINGCHANGE:
+        if(theme==0) apply_theme();
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)wp,c.text);
+        SetBkColor((HDC)wp,c.field);
+        return (LRESULT)fieldBrush;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc=BeginPaint(hwnd,&ps);
+        paint(hwnd,dc);
+        EndPaint(hwnd,&ps);
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+        if(settings&&(wp==VK_NEXT||wp==VK_PRIOR||wp==VK_DOWN||wp==VK_UP)){
+            int delta=(wp==VK_NEXT||wp==VK_PRIOR)?S(260):S(40);
+            scrollSettings+=wp==VK_UP||wp==VK_PRIOR?-delta:delta;
+            if(scrollSettings>scrollMax)scrollSettings=scrollMax;
+            if(scrollSettings<0)scrollSettings=0;
+            InvalidateRect(hwnd,NULL,FALSE);return 0;
+        }
+        break;
+    case WM_MOUSEWHEEL:
+        if(settings){
+            scrollSettings-=MulDiv(GET_WHEEL_DELTA_WPARAM(wp),S(75),WHEEL_DELTA);
+            if(scrollSettings<0)scrollSettings=0;
+            if(scrollSettings>scrollMax)scrollSettings=scrollMax;
+            hot=A_NONE;InvalidateRect(hwnd,NULL,FALSE);return 0;
+        }
+        break;
+    case WM_MOUSEMOVE: {
+        POINT p={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        int next=hit_test(p);
+
+        if(next!=hot) {
+            int old=hot;
+            hot=next;
+            if(old)invalidate_hit(hwnd,old);
+            if(next)invalidate_hit(hwnd,next);
+        }
+
+        TRACKMOUSEEVENT track={sizeof(track),TME_LEAVE,hwnd,0};
+        TrackMouseEvent(&track);
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        if(hot)invalidate_hit(hwnd,hot);
+        hot=A_NONE;
+        return 0;
+
+    case WM_MBUTTONUP:{
+        POINT pt={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        if(!full)tab_remove(tab_at(pt));
+        return 0;
+    }
+    case WM_RBUTTONUP:{
+        POINT pt={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        int i=tab_at(pt);
+        if(full||i<0)return 0;
+        int id=tabs[i].id;
+        HMENU menu=CreatePopupMenu();
+        AppendMenuW(menu,MF_STRING,1,L"New tab");
+        AppendMenuW(menu,MF_STRING,2,tabs[i].muted?L"Unmute tab":L"Mute tab");
+        AppendMenuW(menu,MF_STRING,3,L"Reopen closed tab");
+        AppendMenuW(menu,MF_STRING,4,L"Move left");
+        AppendMenuW(menu,MF_STRING,5,L"Move right");
+        AppendMenuW(menu,MF_STRING,7,tabs[i].pinned?L"Unpin tab":L"Pin tab");
+        AppendMenuW(menu,MF_STRING,6,L"Close tab");
+        ClientToScreen(hwnd,&pt);
+        int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,NULL);
+        DestroyMenu(menu);i=index_for(id);
+        if(i<0)return 0;
+        if(cmd==1)action(A_NEW_TAB);
+        if(cmd==2)view_mute(id);
+        if(cmd==3)action(A_REOPEN);
+        if(cmd==4)move_tab(i,i-1);
+        if(cmd==5)move_tab(i,i+1);
+        if(cmd==6)tab_remove(i);
+        if(cmd==7)toggle_pin(i);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:dragging=-1;pressed=A_NONE;return 0;
+    case WM_LBUTTONDOWN: {
+        POINT p={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        if(full&&!tabs[activeTab].blank)return 0;
+        pressed=hit_test(p);
+        dragging=pressed>=TAB_PICK&&pressed<TAB_PICK+tabCount?tabs[pressed-TAB_PICK].id:-1;
+        dragStart=p;
+
+        if(!pressed && !settings &&
+            tabs[activeTab].blank &&
+            PtInRect(&newField,p) && newSearch)
+            SetFocus(newSearch);
+
+        if(pressed)SetCapture(hwnd);
+        return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        POINT p={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        int a=hit_test(p), previous=pressed;
+        int from=index_for(dragging),to=tab_at(p);
+        if(from>=0&&to>=0&&from!=to&&abs(p.x-dragStart.x)>S(4)){
+            ReleaseCapture();move_tab(from,to);return 0;
+        }
+        pressed=A_NONE;
+
+        if(GetCapture()==hwnd)ReleaseCapture();
+        if(a && a==previous)action(a);
+
+        return 0;
+    }
+
+
+
+    case SWV_ACTION:
+        action((int)wp);
+        return 0;
+
+    case SWV_ERROR:
+        MessageBoxW(hwnd,L"WebView2 failed to initialize. Check the Evergreen Runtime.",
+            L"Search WV",MB_OK|MB_ICONERROR);
+        return 0;
+
+    case SWV_TAB_CLOSED:
+        for(int i=0;i<tabCount;++i)
+            if(tabs[i].id==(int)wp) {
+                tab_remove(i);
+                break;
+            }
+        return 0;
+
+    case SWV_RECOVER:view_recover((int)wp,(int)lp);return 0;
+    case SWV_FINALIZE:view_finish_close();return 0;
+    case SWV_NOTICE:
+        if(wp==5){MessageBoxW(hwnd,L"Permission updated. Reload the site to apply.",L"Search WV",MB_ICONINFORMATION);return 0;}
+        MessageBoxW(hwnd,wp==1?L"128 tabs open. Close a tab or use Ctrl+N.":
+            wp==2?L"The saved password vault is unavailable in private windows.":
+            wp==3?L"Could not update this permission.":
+            wp==4?L"Automatic recovery paused after repeated failures. Reload or reopen the tab.":
+            L"Session cleanup was incomplete. Some temporary files or browsing data may remain.",
+            L"Search WV",MB_ICONWARNING);return 0;
+    case WM_TIMER:
+        if(wp==SWV_CLEAN_WAIT){view_maintenance();return 0;}
+        if(wp==SWV_ADAPTIVE_TIMER) {
+            BOOL dashboard=settings&&performancePage;
+
+            swv_perf_poll(dashboard);
+
+            if(dashboard&&!IsIconic(hwnd))
+                InvalidateRect(hwnd,NULL,FALSE);
+
+            return 0;
+        }
+        if(wp==SWV_CLOSE_TIMER){KillTimer(hwnd,SWV_CLOSE_TIMER);view_timeout();}
+        return 0;
+
+    case WM_CLOSE:
+        KillTimer(hwnd,SWV_ADAPTIVE_TIMER);
+        accounts_close();
+        view_close();
+        return 0;
+
+    case SWV_CLOSED:
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        for(int i=0;i<tabCount;i++)if(tabs[i].icon)DestroyIcon(tabs[i].icon);
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
+    (void)previous;
+    privateWindow=cmd&&!_wcsicmp(cmd,L"--private");
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    if(FAILED(CoInitializeEx(NULL,COINIT_APARTMENTTHREADED)))
+        return 1;
+
+    svg_init();
+
+    WNDCLASSW wc={0};
+    wc.lpfnWndProc=proc;
+    wc.hInstance=instance;
+    wc.hCursor=LoadCursorW(NULL,IDC_ARROW);
+    wc.lpszClassName=L"SearchWV.Native";
+    wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(IDI_SEARCHWV));
+    wc.style=CS_DBLCLKS;
+
+    if(!RegisterClassW(&wc))return 1;
+
+    HWND hwnd=CreateWindowExW(0,wc.lpszClassName,privateWindow?L"Search WV - Private":L"Search WV",
+        WS_POPUP|WS_THICKFRAME|WS_SYSMENU|WS_MINIMIZEBOX|
+        WS_MAXIMIZEBOX|WS_CLIPCHILDREN,
+        CW_USEDEFAULT,CW_USEDEFAULT,1200,800,
+        NULL,NULL,instance,NULL);
+
+    if(!hwnd)return 2;
+
+    SetWindowPos(hwnd,NULL,0,0,0,0,
+        SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_FRAMECHANGED);
+
+    ShowWindow(hwnd,show);
+    UpdateWindow(hwnd);
+
+    view_preferences(theme,folder);
+
+    experimental=(swvMode&1)!=0 ||
+        (cmd && !_wcsicmp(cmd,L"--experiments"));
+
+    {
+        DWORD gaming[P_COUNT]={0};
+
+        gaming[P_START]=0;
+        gaming[P_IDLE]=1;
+        gaming[P_KEEP]=0;
+        gaming[P_MEMORY]=1;
+        gaming[P_LIMIT]=1;
+        gaming[P_TRANSLATE]=1;
+        gaming[P_HINTS]=1;
+
+        if(P_COUNT>7) {
+            gaming[P_COUNT-1]=1;
+        }
+
+        view_tuning(
+            (swvMode&2)?gaming:tuning,
+            experimental
+        );
+    }
+    swv_perf_init();
+
+    SetTimer(hwnd,SWV_ADAPTIVE_TIMER,5000,NULL);
+
+    if(!view_create(hwnd,L"about:blank"))
+        PostMessageW(hwnd,SWV_ERROR,0,0);
+
+    layout();InvalidateRect(hwnd,NULL,FALSE);
+    int argc=0;
+    LPWSTR *args=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if(args&&argc==2&&wcslen(args[1])<8192&&
+       (!_wcsnicmp(args[1],L"https://",8)||!_wcsnicmp(args[1],L"http://",7))){
+        SetWindowTextW(address,args[1]);open_page(args[1]);view_focus();
+    }else if(!IsIconic(hwnd))SetFocus(newSearch?newSearch:address);
+    if(args)LocalFree(args);
+    MSG msg={0};
+
+    while(GetMessageW(&msg,NULL,0,0)>0) {
+        if(accounts_message(&msg))continue;
+        if(msg.message==WM_KEYDOWN || msg.message==WM_SYSKEYDOWN) {
+            int ctrl=GetKeyState(VK_CONTROL)&0x8000;
+            int alt=GetKeyState(VK_MENU)&0x8000;
+
+            int shift=GetKeyState(VK_SHIFT)&0x8000;
+            int special=msg.wParam==VK_F11?A_FULL:
+                msg.wParam==VK_ESCAPE?(full?A_FULL:A_STOP):
+                ctrl&&shift&&msg.wParam=='T'?A_REOPEN:
+                ctrl&&msg.wParam=='N'?(shift?A_PRIVATE:A_WINDOW):
+                ctrl&&msg.wParam=='H'?A_HISTORY:
+                ctrl&&msg.wParam=='D'?A_BOOKMARK:
+                ctrl&&shift&&msg.wParam=='B'?A_BOOKS:A_NONE;
+            if(special){action(special);continue;}
+            if(ctrl && msg.wParam=='T') {
+                action(A_NEW_TAB);
+                continue;
+            }
+
+            if(ctrl && msg.wParam=='W') {
+                action(A_CLOSE_TAB);
+                continue;
+            }
+
+            if(ctrl && msg.wParam==VK_TAB) {
+                action((GetKeyState(VK_SHIFT)&0x8000)?
+                    A_PREV_TAB:A_NEXT_TAB);
+                continue;
+            }
+
+            if(ctrl && msg.wParam=='L') {
+                action(A_FOCUS);
+                continue;
+            }
+
+            if(ctrl && msg.wParam==VK_OEM_COMMA) {
+                action(A_SETTINGS);
+                continue;
+            }
+
+            if(msg.wParam==VK_F5) {
+                action(A_RELOAD);
+                continue;
+            }
+
+            if(alt && (msg.wParam==VK_LEFT||msg.wParam==VK_RIGHT)) {
+                action(msg.wParam==VK_LEFT?A_BACK:A_FORWARD);
+                continue;
+            }
+        }
+
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if(bodyFont)DeleteObject(bodyFont);
+    if(titleFont)DeleteObject(titleFont);
+    if(headingFont)DeleteObject(headingFont);
+    if(fieldBrush)DeleteObject(fieldBrush);
+
+    svg_shutdown();
+    if(gooseReady)goose_exit();
+    CoUninitialize();
+
+    return (int)msg.wParam;
+}
+
+BOOL swv_dark_mode(void){return is_dark();}
