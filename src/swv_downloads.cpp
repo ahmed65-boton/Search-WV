@@ -8,9 +8,15 @@
 #include <shlobj.h>
 #include <wrl.h>
 #include <WebView2.h>
+#include <winhttp.h>
+#include <bcrypt.h>
 
 #include <string>
 #include <vector>
+#include <memory>
+#include <mutex>
+#include <deque>
+#include <thread>
 #include <algorithm>
 
 using std::min;
@@ -22,6 +28,8 @@ using std::max;
 #pragma comment(lib,"gdiplus.lib")
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"winhttp.lib")
+#pragma comment(lib,"bcrypt.lib")
 
 namespace swvd {
 
@@ -31,7 +39,27 @@ using Microsoft::WRL::Callback;
 using Operation =
     ComPtr<ICoreWebView2DownloadOperation>;
 
-static std::vector<Operation> downloads;
+struct Entry {
+    Operation op;
+
+    bool aria2 = false;
+    std::wstring uri;
+    std::wstring cookie;
+    std::wstring path;
+    std::wstring dir;
+    std::wstring name;
+
+    std::wstring gid;
+    int ariaStatus = 0;
+    INT64 ariaReceived = 0;
+    INT64 ariaTotal = -1;
+    std::wstring ariaError;
+};
+
+using EntryPtr = std::shared_ptr<Entry>;
+
+static std::mutex sync;
+static std::vector<EntryPtr> downloads;
 
 static HWND popup = nullptr;
 static HWND browser = nullptr;
@@ -49,12 +77,14 @@ static ULONGLONG noticeTime = 0;
 struct Button {
     RECT bounds{};
     int action = 0;
-    Operation op;
+    EntryPtr entry;
 };
 
 static std::vector<Button> buttons;
-static Operation pressed;
+static EntryPtr pressed;
 static int pressedAction = -1;
+
+static void notify_panel();
 
 #include "swv_download_icons.inc"
 
@@ -239,21 +269,1066 @@ static void status(const wchar_t* value) {
         InvalidateRect(popup,nullptr,FALSE);
 }
 
+// --- aria2 download service (JSON-RPC over localhost) ---
+
+enum AriaCommandKind {
+    ARIA_ADD,
+    ARIA_PAUSE,
+    ARIA_RESUME,
+    ARIA_STOP
+};
+
+struct AriaCommand {
+    AriaCommandKind kind;
+    EntryPtr entry;
+};
+
+static std::deque<AriaCommand> ariaCommands;
+static HANDLE ariaWake = nullptr;
+static HANDLE ariaThread = nullptr;
+static volatile LONG ariaStop = 0;
+
+static HINTERNET ariaSession = nullptr;
+static HINTERNET ariaConnect = nullptr;
+static HANDLE ariaProcess = nullptr;
+static int ariaPort = 0;
+static std::string ariaSecret;
+
+static void notify_panel() {
+    HWND w = popup;
+
+    if (w)
+        PostMessageW(w,WM_APP+50,0,0);
+}
+
+static std::string utf8_of(const std::wstring& value) {
+    if (value.empty())
+        return {};
+
+    int length = WideCharToMultiByte(
+        CP_UTF8,0,value.c_str(),int(value.size()),
+        nullptr,0,nullptr,nullptr
+    );
+
+    if (length<=0)
+        return {};
+
+    std::string result(length,'\0');
+
+    WideCharToMultiByte(
+        CP_UTF8,0,value.c_str(),int(value.size()),
+        result.data(),length,nullptr,nullptr
+    );
+
+    return result;
+}
+
+static std::wstring wide_of(const std::string& value) {
+    if (value.empty())
+        return {};
+
+    int length = MultiByteToWideChar(
+        CP_UTF8,0,value.c_str(),int(value.size()),
+        nullptr,0
+    );
+
+    if (length<=0)
+        return {};
+
+    std::wstring result(length,L'\0');
+
+    MultiByteToWideChar(
+        CP_UTF8,0,value.c_str(),int(value.size()),
+        result.data(),length
+    );
+
+    return result;
+}
+
+static std::string json_quote(const std::wstring& value) {
+    std::string input = utf8_of(value);
+    std::string result = "\"";
+
+    for (unsigned char c : input) {
+        switch (c) {
+        case '"': result += "\\\""; break;
+        case '\\': result += "\\\\"; break;
+        case '\b': result += "\\b"; break;
+        case '\f': result += "\\f"; break;
+        case '\n': result += "\\n"; break;
+        case '\r': result += "\\r"; break;
+        case '\t': result += "\\t"; break;
+        default:
+            if (c<0x20) {
+                char escaped[8]{};
+                sprintf_s(escaped,"\\u%04x",unsigned(c));
+                result += escaped;
+            }
+            else {
+                result += char(c);
+            }
+        }
+    }
+
+    result.push_back('"');
+    return result;
+}
+
+static bool parse_json_string(
+    const std::string& body,size_t& pos,std::string& result
+) {
+    if (pos>=body.size() || body[pos]!='"')
+        return false;
+
+    ++pos;
+    result.clear();
+
+    while (pos<body.size()) {
+        char c = body[pos++];
+
+        if (c=='"')
+            return true;
+
+        if (c!='\\') {
+            result += c;
+            continue;
+        }
+
+        if (pos>=body.size())
+            return false;
+
+        char escaped = body[pos++];
+
+        switch (escaped) {
+        case '"': result += '"'; break;
+        case '\\': result += '\\'; break;
+        case '/': result += '/'; break;
+        case 'b': result += '\b'; break;
+        case 'f': result += '\f'; break;
+        case 'n': result += '\n'; break;
+        case 'r': result += '\r'; break;
+        case 't': result += '\t'; break;
+        case 'u': {
+            if (pos+4>body.size())
+                return false;
+
+            unsigned code = 0;
+
+            for (int k=0;k<4;++k) {
+                char h = body[pos++];
+
+                if (h>='0' && h<='9') code = code*16+unsigned(h-'0');
+                else if (h>='a' && h<='f') code = code*16+unsigned(h-'a'+10);
+                else if (h>='A' && h<='F') code = code*16+unsigned(h-'A'+10);
+                else return false;
+            }
+
+            if (code<0x80) {
+                result += char(code);
+            }
+            else if (code<0x800) {
+                result += char(0xC0|(code>>6));
+                result += char(0x80|(code&0x3F));
+            }
+            else {
+                result += char(0xE0|(code>>12));
+                result += char(0x80|((code>>6)&0x3F));
+                result += char(0x80|(code&0x3F));
+            }
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+
+    return false;
+}
+
+static bool json_value_position(
+    const std::string& body,const char* key,size_t& pos
+) {
+    std::string token = std::string("\"")+key+"\"";
+    size_t from = 0;
+
+    while ((from=body.find(token,from))!=std::string::npos) {
+        size_t i = from+token.size();
+
+        while (i<body.size() && (body[i]==' '||body[i]=='\t'||
+               body[i]=='\r'||body[i]=='\n'))
+            ++i;
+
+        if (i<body.size() && body[i]==':') {
+            ++i;
+
+            while (i<body.size() && (body[i]==' '||body[i]=='\t'||
+                   body[i]=='\r'||body[i]=='\n'))
+                ++i;
+
+            pos = i;
+            return true;
+        }
+
+        from += token.size();
+    }
+
+    return false;
+}
+
+static bool json_string_field(
+    const std::string& body,const char* key,std::wstring& result
+) {
+    size_t pos = 0;
+
+    if (!json_value_position(body,key,pos) ||
+        pos>=body.size() || body[pos]!='"')
+        return false;
+
+    std::string raw;
+
+    if (!parse_json_string(body,pos,raw))
+        return false;
+
+    result = wide_of(raw);
+    return true;
+}
+
+static bool json_integer_field(
+    const std::string& body,const char* key,long long& result
+) {
+    size_t pos = 0;
+
+    if (!json_value_position(body,key,pos))
+        return false;
+
+    bool quoted = false;
+
+    if (pos<body.size() && body[pos]=='"') {
+        quoted = true;
+        ++pos;
+    }
+
+    size_t start = pos;
+
+    if (pos<body.size() && (body[pos]=='-'||body[pos]=='+'))
+        ++pos;
+
+    while (pos<body.size() && body[pos]>='0' && body[pos]<='9')
+        ++pos;
+
+    if (pos==start || (quoted && (pos>=body.size() || body[pos]!='"')))
+        return false;
+
+    try {
+        result = std::stoll(body.substr(start,pos-start));
+    }
+    catch (...) {
+        return false;
+    }
+
+    return true;
+}
+
+static bool json_result_string(
+    const std::string& body,std::wstring& result
+) {
+    size_t pos = 0;
+
+    if (!json_value_position(body,"result",pos) ||
+        pos>=body.size() || body[pos]!='"')
+        return false;
+
+    std::string raw;
+
+    if (!parse_json_string(body,pos,raw))
+        return false;
+
+    result = wide_of(raw);
+    return true;
+}
+
+static std::wstring module_folder() {
+    wchar_t module[32768]{};
+    DWORD length = GetModuleFileNameW(nullptr,module,32768);
+
+    if (!length || length>=32768)
+        return {};
+
+    std::wstring path(module,length);
+    size_t slash = path.find_last_of(L"\\/");
+
+    if (slash==std::wstring::npos)
+        return {};
+
+    return path.substr(0,slash+1);
+}
+
+static std::wstring aria_exe() {
+    std::wstring base = module_folder();
+
+    if (base.empty())
+        return {};
+
+    std::wstring path = base+L"aria2c.exe";
+
+    if (GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)
+        return path;
+
+    path = base+L"aria2\\aria2c.exe";
+
+    if (GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)
+        return path;
+
+    return {};
+}
+
+static std::wstring quote_arg(const std::wstring& value) {
+    std::wstring result = L"\"";
+
+    for (wchar_t c : value) {
+        if (c==L'"')
+            result += L"\\\"";
+        else
+            result += c;
+    }
+
+    result.push_back(L'"');
+    return result;
+}
+
+static std::string random_secret() {
+    unsigned char raw[16]{};
+
+    if (!BCryptGenRandom(
+        nullptr,raw,sizeof(raw),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    )) {
+        LARGE_INTEGER counter{};
+        QueryPerformanceCounter(&counter);
+
+        for (unsigned i=0;i<sizeof(raw);++i)
+            raw[i] = (unsigned char)(
+                (counter.QuadPart>>((i%8)*8)) ^
+                (GetTickCount64()>>((i%8)*8))
+            );
+    }
+
+    static const char hex[] = "0123456789abcdef";
+    std::string result;
+
+    for (unsigned char c : raw) {
+        result += hex[c>>4];
+        result += hex[c&15];
+    }
+
+    return result;
+}
+
+static bool http_post(const std::string& body,std::string& response) {
+    if (!ariaConnect)
+        return false;
+
+    HINTERNET request = WinHttpOpenRequest(
+        ariaConnect,L"POST",L"/jsonrpc",
+        nullptr,WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,0
+    );
+
+    if (!request)
+        return false;
+
+    static const wchar_t headers[] =
+        L"Content-Type: application/json\r\n";
+
+    BOOL ok = WinHttpSendRequest(
+        request,headers,(DWORD)-1L,
+        (LPVOID)body.data(),(DWORD)body.size(),
+        (DWORD)body.size(),0
+    );
+
+    if (ok)
+        ok = WinHttpReceiveResponse(request,nullptr);
+
+    if (ok) {
+        DWORD available = 0;
+
+        while (WinHttpQueryDataAvailable(request,&available) &&
+               available>0) {
+            std::string chunk(available,'\0');
+            DWORD read = 0;
+
+            if (!WinHttpReadData(
+                    request,chunk.data(),available,&read
+                ) || !read)
+                break;
+
+            chunk.resize(read);
+            response += chunk;
+        }
+    }
+
+    WinHttpCloseHandle(request);
+    return ok && !response.empty();
+}
+
+static bool rpc_call(
+    const char* method,const std::string& params,
+    std::string& response
+) {
+    if (!ariaConnect)
+        return false;
+
+    response.clear();
+
+    std::string body =
+        "{\"jsonrpc\":\"2.0\",\"id\":\"swv\",\"method\":\"";
+
+    body += method;
+    body += "\",\"params\":[\"token:";
+    body += ariaSecret;
+    body += "\"";
+
+    if (!params.empty()) {
+        body += ",";
+        body += params;
+    }
+
+    body += "]}";
+    return http_post(body,response);
+}
+
+static void close_daemon_http() {
+    if (ariaConnect) {
+        WinHttpCloseHandle(ariaConnect);
+        ariaConnect = nullptr;
+    }
+
+    if (ariaSession) {
+        WinHttpCloseHandle(ariaSession);
+        ariaSession = nullptr;
+    }
+}
+
+static void drop_daemon(bool terminate) {
+    close_daemon_http();
+
+    if (ariaProcess) {
+        if (terminate)
+            TerminateProcess(ariaProcess,0);
+
+        CloseHandle(ariaProcess);
+        ariaProcess = nullptr;
+    }
+
+    ariaPort = 0;
+    ariaSecret.clear();
+}
+
+static void stop_daemon() {
+    if (ariaConnect) {
+        std::string ignored;
+        rpc_call("aria2.forceShutdown","",ignored);
+    }
+
+    if (ariaProcess)
+        WaitForSingleObject(ariaProcess,600);
+
+    drop_daemon(true);
+}
+
+static bool ensure_daemon() {
+    if (ariaConnect) {
+        if (ariaProcess &&
+            WaitForSingleObject(ariaProcess,0)==WAIT_TIMEOUT)
+            return true;
+
+        drop_daemon(true);
+    }
+
+    std::wstring exe = aria_exe();
+
+    if (exe.empty())
+        return false;
+
+    wchar_t temp[32768]{};
+    DWORD tempLength = GetTempPathW(32768,temp);
+    std::wstring dir = tempLength
+        ? std::wstring(temp,tempLength)
+        : std::wstring(L".");
+
+    wchar_t self[32]{};
+    swprintf_s(self,L"%lu",(unsigned long)GetCurrentProcessId());
+
+    for (int attempt=0;attempt<8;++attempt) {
+        int port = 20000+int(
+            (GetTickCount64()+
+             (unsigned long long)attempt*7919u+
+             (unsigned long long)GetCurrentProcessId()*131u)%40000u
+        );
+
+        std::string secret = random_secret();
+
+        std::wstring command =
+            quote_arg(exe)+
+            L" --enable-rpc=true --rpc-listen-all=false"+
+            L" --rpc-listen-port="+std::to_wstring(port)+
+            L" --rpc-secret="+wide_of(secret)+
+            L" --stop-with-process="+self+
+            L" --no-conf=true --console-log-level=warn"+
+            L" --summary-interval=0 --download-result=hide"+
+            L" --continue=true --max-connection-per-server=16"+
+            L" --split=16 --min-split-size=1M"+
+            L" --max-tries=0 --retry-wait=3"+
+            L" --dir="+quote_arg(dir);
+
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+
+        PROCESS_INFORMATION process{};
+
+        if (!CreateProcessW(
+            exe.c_str(),command.data(),nullptr,nullptr,FALSE,
+            CREATE_NO_WINDOW,nullptr,nullptr,
+            &startup,&process
+        ))
+            continue;
+
+        CloseHandle(process.hThread);
+        ariaProcess = process.hProcess;
+        ariaPort = port;
+        ariaSecret = secret;
+
+        ariaSession = WinHttpOpen(
+            L"SearchWV/1.0",WINHTTP_ACCESS_TYPE_NO_PROXY,
+            WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0
+        );
+
+        if (!ariaSession) {
+            drop_daemon(true);
+            continue;
+        }
+
+        WinHttpSetTimeouts(ariaSession,1000,1000,1500,2500);
+
+        ariaConnect = WinHttpConnect(
+            ariaSession,L"127.0.0.1",(INTERNET_PORT)port,0
+        );
+
+        if (!ariaConnect) {
+            drop_daemon(true);
+            continue;
+        }
+
+        bool ready = false;
+
+        for (int i=0;i<40;++i) {
+            if (WaitForSingleObject(ariaProcess,0)==WAIT_OBJECT_0)
+                break;
+
+            std::string response;
+
+            if (rpc_call("aria2.getVersion","",response) &&
+                response.find("\"result\"")!=std::string::npos) {
+                ready = true;
+                break;
+            }
+
+            Sleep(50);
+        }
+
+        if (ready)
+            return true;
+
+        drop_daemon(true);
+    }
+
+    return false;
+}
+
+static void split_target(
+    const std::wstring& target,
+    std::wstring& dir,std::wstring& name
+) {
+    size_t slash = target.find_last_of(L"\\/");
+
+    if (slash==std::wstring::npos) {
+        dir.clear();
+        name = target;
+        return;
+    }
+
+    dir = target.substr(0,slash);
+    name = target.substr(slash+1);
+
+    if (dir.empty() && !target.empty() && target[0]==L'\\')
+        dir = L"\\";
+}
+
+static bool start_aria_job(
+    const EntryPtr& entry,std::wstring& gid,std::wstring& error
+) {
+    std::wstring uri,cookie,dir,name;
+
+    {
+        std::lock_guard<std::mutex> lock(sync);
+        uri = entry->uri;
+        cookie = entry->cookie;
+        dir = entry->dir;
+        name = entry->name;
+    }
+
+    if (!ensure_daemon()) {
+        error = L"aria2c could not start";
+        return false;
+    }
+
+    std::string params =
+        "["+json_quote(uri)+"],"+
+        "{\"dir\":"+json_quote(dir)+
+        ",\"out\":"+json_quote(name);
+
+    if (!cookie.empty())
+        params += ",\"header\":["+json_quote(L"Cookie: "+cookie)+"]";
+
+    params += "}";
+
+    std::string response;
+
+    if (!rpc_call("aria2.addUri",params,response)) {
+        error = L"Download service did not respond";
+        return false;
+    }
+
+    if (response.find("\"error\"")!=std::string::npos) {
+        std::wstring message;
+
+        if (json_string_field(response,"message",message))
+            error = message;
+        else
+            error = L"Could not start download";
+
+        return false;
+    }
+
+    if (!json_result_string(response,gid) || gid.empty()) {
+        error = L"Download service returned no id";
+        return false;
+    }
+
+    return true;
+}
+
+static void remove_partial(const std::wstring& path) {
+    std::wstring control = path+L".aria2";
+
+    for (int i=0;i<12;++i) {
+        DeleteFileW(path.c_str());
+        DeleteFileW(control.c_str());
+
+        if (GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(control.c_str())==INVALID_FILE_ATTRIBUTES)
+            break;
+
+        Sleep(50);
+    }
+}
+
+static void process_aria_command(const AriaCommand& command) {
+    EntryPtr entry = command.entry;
+
+    if (!entry)
+        return;
+
+    if (command.kind==ARIA_ADD) {
+        std::wstring gid,error;
+
+        if (start_aria_job(entry,gid,error)) {
+            std::lock_guard<std::mutex> lock(sync);
+            entry->gid = gid;
+            entry->ariaStatus = 1;
+            entry->ariaError.clear();
+        }
+        else {
+            std::lock_guard<std::mutex> lock(sync);
+            entry->ariaStatus = 5;
+            entry->ariaError = error;
+        }
+
+        notify_panel();
+        return;
+    }
+
+    if (command.kind==ARIA_PAUSE) {
+        std::wstring gid;
+        int state = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(sync);
+            gid = entry->gid;
+            state = entry->ariaStatus;
+        }
+
+        if (!gid.empty() && state<=2) {
+            std::string response;
+
+            if (rpc_call(
+                    "aria2.forcePause",json_quote(gid),response
+                ) && response.find("\"error\"")==std::string::npos) {
+                std::lock_guard<std::mutex> lock(sync);
+
+                if (entry->gid==gid)
+                    entry->ariaStatus = 3;
+            }
+        }
+
+        notify_panel();
+        return;
+    }
+
+    if (command.kind==ARIA_RESUME) {
+        std::wstring gid;
+        int state = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(sync);
+            gid = entry->gid;
+            state = entry->ariaStatus;
+        }
+
+        if (state==3 && !gid.empty()) {
+            std::string response;
+
+            if (rpc_call(
+                    "aria2.unpause",json_quote(gid),response
+                ) && response.find("\"error\"")==std::string::npos) {
+                std::lock_guard<std::mutex> lock(sync);
+
+                if (entry->gid==gid)
+                    entry->ariaStatus = 1;
+            }
+        }
+        else {
+            if (!gid.empty()) {
+                std::string ignored;
+                rpc_call(
+                    "aria2.removeDownloadResult",json_quote(gid),ignored
+                );
+            }
+
+            std::wstring newGid,error;
+
+            if (start_aria_job(entry,newGid,error)) {
+                std::lock_guard<std::mutex> lock(sync);
+                entry->gid = newGid;
+                entry->ariaStatus = 1;
+                entry->ariaError.clear();
+            }
+            else {
+                std::lock_guard<std::mutex> lock(sync);
+                entry->ariaStatus = 5;
+                entry->ariaError = error;
+            }
+        }
+
+        notify_panel();
+        return;
+    }
+
+    if (command.kind==ARIA_STOP) {
+        std::wstring gid,path;
+        int state = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(sync);
+            gid = entry->gid;
+            path = entry->path;
+            state = entry->ariaStatus;
+        }
+
+        if (state==4)
+            return;
+
+        bool complete = false;
+
+        if (!gid.empty()) {
+            std::string statusResponse;
+
+            if (rpc_call(
+                    "aria2.tellStatus",json_quote(gid),statusResponse
+                ) && statusResponse.find("\"error\"")==std::string::npos) {
+                std::wstring value;
+                json_string_field(statusResponse,"status",value);
+
+                if (value==L"complete")
+                    complete = true;
+            }
+
+            if (!complete) {
+                std::string ignored;
+                rpc_call("aria2.forceRemove",json_quote(gid),ignored);
+                rpc_call(
+                    "aria2.removeDownloadResult",json_quote(gid),ignored
+                );
+            }
+        }
+
+        if (complete) {
+            std::lock_guard<std::mutex> lock(sync);
+            entry->ariaStatus = 4;
+        }
+        else {
+            remove_partial(path);
+
+            std::lock_guard<std::mutex> lock(sync);
+            entry->ariaStatus = 6;
+            entry->gid.clear();
+        }
+
+        notify_panel();
+    }
+}
+
+static void poll_aria() {
+    std::vector<std::pair<EntryPtr,std::wstring>> jobs;
+
+    {
+        std::lock_guard<std::mutex> lock(sync);
+
+        for (const auto& entry : downloads) {
+            if (!entry || !entry->aria2 || entry->gid.empty())
+                continue;
+
+            if (entry->ariaStatus>=0 && entry->ariaStatus<=2)
+                jobs.emplace_back(entry,entry->gid);
+        }
+    }
+
+    if (jobs.empty())
+        return;
+
+    for (const auto& job : jobs) {
+        std::string response;
+
+        if (!rpc_call(
+                "aria2.tellStatus",json_quote(job.second),response
+            )) {
+            drop_daemon(true);
+            std::lock_guard<std::mutex> lock(sync);
+
+            for (const auto& entry : downloads) {
+                if (entry && entry->aria2 &&
+                    entry->ariaStatus<=2 && !entry->gid.empty()) {
+                    entry->ariaStatus = 5;
+                    entry->ariaError = L"Download service stopped";
+                }
+            }
+
+            notify_panel();
+            return;
+        }
+
+        if (response.find("\"error\"")!=std::string::npos) {
+            std::wstring message;
+
+            if (!json_string_field(response,"message",message))
+                message = L"Download error";
+
+            std::lock_guard<std::mutex> lock(sync);
+
+            if (job.first->gid==job.second) {
+                job.first->ariaStatus = 5;
+                job.first->ariaError = message;
+            }
+
+            continue;
+        }
+
+        std::wstring status;
+        json_string_field(response,"status",status);
+
+        long long total = -1, completed = 0;
+        json_integer_field(response,"totalLength",total);
+        json_integer_field(response,"completedLength",completed);
+
+        int mapped = 1;
+
+        if (status==L"active") mapped = 1;
+        else if (status==L"waiting") mapped = 2;
+        else if (status==L"paused") mapped = 3;
+        else if (status==L"complete") mapped = 4;
+        else if (status==L"error") mapped = 5;
+        else if (status==L"removed") mapped = 6;
+
+        std::wstring error;
+
+        if (mapped==5) {
+            std::wstring message;
+            long long code = 0;
+
+            if (json_string_field(response,"errorMessage",message))
+                error = message;
+            else
+                error = L"Download error";
+
+            if (json_integer_field(response,"errorCode",code)) {
+                error += L" (code "+std::to_wstring(code)+L")";
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(sync);
+
+            if (job.first->gid==job.second) {
+                job.first->ariaStatus = mapped;
+                job.first->ariaTotal = total;
+                job.first->ariaReceived = completed;
+
+                if (mapped==5)
+                    job.first->ariaError = error;
+            }
+        }
+    }
+
+    notify_panel();
+}
+
+static DWORD WINAPI aria_worker(LPVOID) {
+    while (!InterlockedCompareExchange(&ariaStop,0,0)) {
+        std::deque<AriaCommand> local;
+
+        {
+            std::lock_guard<std::mutex> lock(sync);
+            local.swap(ariaCommands);
+        }
+
+        for (const auto& command : local) {
+            if (InterlockedCompareExchange(&ariaStop,0,0))
+                break;
+
+            process_aria_command(command);
+        }
+
+        if (InterlockedCompareExchange(&ariaStop,0,0))
+            break;
+
+        poll_aria();
+
+        bool active = false;
+
+        {
+            std::lock_guard<std::mutex> lock(sync);
+
+            for (const auto& entry : downloads) {
+                if (entry && entry->aria2 &&
+                    !entry->gid.empty() && entry->ariaStatus<=2) {
+                    active = true;
+                    break;
+                }
+            }
+        }
+
+        WaitForSingleObject(ariaWake,active ? 500u : INFINITE);
+    }
+
+    stop_daemon();
+    return 0;
+}
+
+static bool queue_aria(const EntryPtr& entry,AriaCommandKind kind) {
+    std::lock_guard<std::mutex> lock(sync);
+
+    if (!entry || !entry->aria2)
+        return false;
+
+    if (!ariaWake)
+        ariaWake = CreateEventW(nullptr,FALSE,FALSE,nullptr);
+
+    if (!ariaWake)
+        return false;
+
+    if (!ariaThread)
+        ariaThread = CreateThread(
+            nullptr,0,aria_worker,nullptr,0,nullptr
+        );
+
+    if (!ariaThread)
+        return false;
+
+    ariaCommands.push_back({kind,entry});
+    SetEvent(ariaWake);
+    return true;
+}
+
+bool aria2_add(
+    const std::wstring& uri,
+    const std::wstring& target,
+    const std::wstring& cookies
+) {
+    if (aria_exe().empty())
+        return false;
+
+    auto entry = std::make_shared<Entry>();
+    entry->aria2 = true;
+    entry->uri = uri;
+    entry->cookie = cookies;
+    entry->path = target;
+    split_target(target,entry->dir,entry->name);
+
+    if (entry->dir.empty() || entry->name.empty())
+        return false;
+
+    {
+        std::lock_guard<std::mutex> lock(sync);
+        downloads.insert(downloads.begin(),entry);
+    }
+
+    if (!queue_aria(entry,ARIA_ADD)) {
+        std::lock_guard<std::mutex> lock(sync);
+        entry->ariaStatus = 5;
+        entry->ariaError = L"Download service unavailable";
+    }
+
+    notify_panel();
+    return true;
+}
+
+extern "C" void swvd_shutdown(void) {
+    InterlockedExchange(&ariaStop,1);
+
+    if (ariaWake)
+        SetEvent(ariaWake);
+
+    if (ariaThread) {
+        if (WaitForSingleObject(ariaThread,3000)!=WAIT_OBJECT_0)
+            TerminateThread(ariaThread,0);
+
+        CloseHandle(ariaThread);
+        ariaThread = nullptr;
+    }
+
+    if (ariaWake) {
+        CloseHandle(ariaWake);
+        ariaWake = nullptr;
+    }
+}
+
 static void add_button(
     HDC dc,
     RECT r,
     int action,
-    const Operation& op,
+    const EntryPtr& entry,
     const Theme& p
 ) {
     int index = int(buttons.size());
 
-    buttons.push_back({r,action,op});
+    buttons.push_back({r,action,entry});
 
     bool hover = hovered == index;
 
     bool down =
-        pressed.Get() == op.Get() &&
+        pressed == entry &&
         pressedAction == action;
 
     COLORREF background =
@@ -277,6 +1352,8 @@ static void add_button(
 static void paint(HWND w) {
     PAINTSTRUCT ps{};
     HDC target = BeginPaint(w,&ps);
+
+    std::lock_guard<std::mutex> guard(sync);
 
     RECT r{};
     GetClientRect(w,&r);
@@ -363,49 +1440,87 @@ static void paint(HWND w) {
         i<count && i<offset+3;
         ++i
     ) {
-        auto op = downloads[i];
+        EntryPtr entry = downloads[i];
 
-        if (!op) continue;
+        if (!entry) continue;
 
-        COREWEBVIEW2_DOWNLOAD_STATE state{};
-
-        if (FAILED(op->get_State(&state)))
-            continue;
-
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason{};
-        op->get_InterruptReason(&reason);
-
-        BOOL resumable = FALSE;
-        op->get_CanResume(&resumable);
-
+        bool running = false;
+        bool done = false;
+        bool paused = false;
+        bool canceled = false;
+        bool resumable = false;
         INT64 received = 0;
         INT64 total = -1;
+        std::wstring path;
 
-        op->get_BytesReceived(&received);
-        op->get_TotalBytesToReceive(&total);
+        if (entry->aria2) {
+            path = entry->path;
+            received = entry->ariaReceived;
+            total = entry->ariaTotal;
 
-        bool running =
-            state ==
-            COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+            switch (entry->ariaStatus) {
+            case 0:
+            case 1:
+            case 2:
+                running = true;
+                break;
+            case 3:
+                paused = true;
+                resumable = true;
+                break;
+            case 4:
+                done = true;
+                break;
+            case 5:
+                resumable = true;
+                break;
+            case 6:
+                canceled = true;
+                break;
+            }
+        }
+        else {
+            if (!entry->op) continue;
 
-        ticking=ticking||running;
-        bool done =
-            state ==
-            COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+            COREWEBVIEW2_DOWNLOAD_STATE state{};
 
-        bool paused =
-            state ==
-            COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
-            reason ==
-            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
+            if (FAILED(entry->op->get_State(&state)))
+                continue;
 
-        bool canceled =
-            state ==
-            COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
-            reason ==
-            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason{};
+            entry->op->get_InterruptReason(&reason);
 
-        std::wstring path = path_of(op.Get());
+            BOOL canResume = FALSE;
+            entry->op->get_CanResume(&canResume);
+            resumable = canResume != FALSE;
+
+            entry->op->get_BytesReceived(&received);
+            entry->op->get_TotalBytesToReceive(&total);
+
+            running =
+                state ==
+                COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+
+            ticking = ticking || running;
+
+            done =
+                state ==
+                COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+
+            paused =
+                state ==
+                COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
+                reason ==
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
+
+            canceled =
+                state ==
+                COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
+                reason ==
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+
+            path = path_of(entry->op.Get());
+        }
 
         size_t slash =
             path.find_last_of(L"\\/");
@@ -535,20 +1650,20 @@ static void paint(HWND w) {
         };
 
         if (running) {
-            add_button(dc,left,0,op,p);
-            add_button(dc,right,2,op,p);
+            add_button(dc,left,0,entry,p);
+            add_button(dc,right,2,entry,p);
         }
         else if (done) {
-            add_button(dc,left,3,op,p);
-            add_button(dc,right,4,op,p);
+            add_button(dc,left,3,entry,p);
+            add_button(dc,right,4,entry,p);
         }
         else if (!canceled &&
                  (paused || resumable)) {
 
             if (resumable)
-                add_button(dc,left,1,op,p);
+                add_button(dc,left,1,entry,p);
 
-            add_button(dc,right,2,op,p);
+            add_button(dc,right,2,entry,p);
         }
 
         y += S(115);
@@ -589,7 +1704,7 @@ static void paint(HWND w) {
         const wchar_t* names[] = {
             L"Pause download",
             L"Resume download",
-            L"Cancel download",
+            L"Stop download",
             L"Open file",
             L"Show in folder"
         };
@@ -649,14 +1764,115 @@ static void paint(HWND w) {
 extern "C" void view_downloads(void);
 static void open_folder(){view_downloads();}
 
+static void open_completed(const std::wstring& path,int action) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+
+    if (attrs==INVALID_FILE_ATTRIBUTES ||
+        (attrs&FILE_ATTRIBUTE_DIRECTORY)) {
+        status(L"File no longer exists");
+        return;
+    }
+
+    HRESULT result = E_FAIL;
+
+    if (action==4) {
+        PIDLIST_ABSOLUTE item = nullptr;
+
+        result = SHParseDisplayName(
+            path.c_str(),nullptr,&item,0,nullptr
+        );
+
+        if (SUCCEEDED(result) && item) {
+            result = SHOpenFolderAndSelectItems(
+                item,0,nullptr,0
+            );
+        }
+
+        CoTaskMemFree(item);
+    }
+    else {
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.hwnd = browser;
+        info.lpVerb = L"open";
+        info.lpFile = path.c_str();
+        info.nShow = SW_SHOWNORMAL;
+
+        result = ShellExecuteExW(&info) ? S_OK : E_FAIL;
+    }
+
+    if (FAILED(result))
+        status(L"Action unavailable");
+    else
+        noticeTime = 0;
+
+    if (popup)
+        InvalidateRect(popup,nullptr,FALSE);
+}
+
 static void execute(
-    const Operation& op,int action
+    const EntryPtr& entry,int action
 ) {
-    if (!op) return;
+    if (!entry) return;
+
+    if (entry->aria2) {
+        if (action==0 || action==1 || action==2) {
+            int state = 0;
+
+            {
+                std::lock_guard<std::mutex> lock(sync);
+                state = entry->ariaStatus;
+            }
+
+            if (action==0 && (state<0 || state>2)) {
+                status(L"Nothing to pause");
+                return;
+            }
+
+            if (action==1 && state!=3 && state!=5) {
+                status(L"Resume unavailable");
+                return;
+            }
+
+            if (action==2 && state==4)
+                return;
+
+            AriaCommandKind kind =
+                action==0 ? ARIA_PAUSE :
+                action==1 ? ARIA_RESUME : ARIA_STOP;
+
+            if (!queue_aria(entry,kind)) {
+                status(L"Download service unavailable");
+                return;
+            }
+
+            noticeTime = 0;
+
+            if (popup)
+                InvalidateRect(popup,nullptr,FALSE);
+
+            return;
+        }
+
+        int state = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(sync);
+            state = entry->ariaStatus;
+        }
+
+        if (state!=4 || entry->path.empty())
+            return;
+
+        open_completed(entry->path,action);
+        return;
+    }
+
+    if (!entry->op) return;
 
     COREWEBVIEW2_DOWNLOAD_STATE state{};
 
-    if (FAILED(op->get_State(&state))) {
+    if (FAILED(entry->op->get_State(&state))) {
         status(L"Download unavailable");
         return;
     }
@@ -668,27 +1884,27 @@ static void execute(
     case 0:
         if (state ==
             COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS)
-            result = op->Pause();
+            result = entry->op->Pause();
 
         break;
 
     case 1: {
         BOOL available = FALSE;
-        op->get_CanResume(&available);
+        entry->op->get_CanResume(&available);
 
         if (!available) {
             status(L"Resume unavailable");
             return;
         }
 
-        result = op->Resume();
+        result = entry->op->Resume();
         break;
     }
 
     case 2:
         if (state !=
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED)
-            result = op->Cancel();
+            result = entry->op->Cancel();
 
         break;
 
@@ -698,48 +1914,8 @@ static void execute(
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED)
             return;
 
-        std::wstring path = path_of(op.Get());
-
-        DWORD attrs =
-            GetFileAttributesW(path.c_str());
-
-        if (
-            attrs==INVALID_FILE_ATTRIBUTES ||
-            (attrs&FILE_ATTRIBUTE_DIRECTORY)
-        ) {
-            status(L"File no longer exists");
-            return;
-        }
-
-        if (action==4) {
-            PIDLIST_ABSOLUTE item = nullptr;
-
-            result = SHParseDisplayName(
-                path.c_str(),
-                nullptr,&item,0,nullptr
-            );
-
-            if (SUCCEEDED(result) && item) {
-                result = SHOpenFolderAndSelectItems(
-                    item,0,nullptr,0
-                );
-            }
-
-            CoTaskMemFree(item);
-        }
-        else {
-            SHELLEXECUTEINFOW info{};
-            info.cbSize = sizeof(info);
-            info.hwnd = browser;
-            info.lpVerb = L"open";
-            info.lpFile = path.c_str();
-            info.nShow = SW_SHOWNORMAL;
-
-            result = ShellExecuteExW(&info)
-                ? S_OK : E_FAIL;
-        }
-
-        break;
+        open_completed(path_of(entry->op.Get()),action);
+        return;
     }
     }
 
@@ -771,6 +1947,10 @@ static LRESULT CALLBACK proc(
 
     case WM_PAINT:
         paint(w);
+        return 0;
+
+    case WM_APP+50:
+        InvalidateRect(w,nullptr,FALSE);
         return 0;
 
     case WM_TIMER:
@@ -812,7 +1992,8 @@ static LRESULT CALLBACK proc(
         InvalidateRect(w,nullptr,FALSE);
         return 0;
 
-    case WM_MOUSEWHEEL:
+    case WM_MOUSEWHEEL: {
+        std::lock_guard<std::mutex> lock(sync);
         offset = std::clamp(
             offset+
             (GET_WHEEL_DELTA_WPARAM(wp)<0?1:-1),
@@ -823,6 +2004,7 @@ static LRESULT CALLBACK proc(
         hovered = -1;
         InvalidateRect(w,nullptr,FALSE);
         return 0;
+    }
 
     case WM_LBUTTONDOWN: {
         POINT pt{
@@ -832,7 +2014,7 @@ static LRESULT CALLBACK proc(
 
         for (const auto& button:buttons) {
             if (PtInRect(&button.bounds,pt)) {
-                pressed = button.op;
+                pressed = button.entry;
                 pressedAction = button.action;
 
                 SetCapture(w);
@@ -853,7 +2035,7 @@ static LRESULT CALLBACK proc(
         auto selected = pressed;
         int action = pressedAction;
 
-        pressed.Reset();
+        pressed.reset();
         pressedAction = -1;
 
         if (GetCapture()==w)
@@ -864,7 +2046,7 @@ static LRESULT CALLBACK proc(
 
             for (const auto& button:buttons) {
                 if (
-                    button.op.Get()==selected.Get() &&
+                    button.entry == selected &&
                     button.action==action &&
                     PtInRect(&button.bounds,pt)
                 ) {
@@ -901,7 +2083,7 @@ static LRESULT CALLBACK proc(
     }
 
     case WM_CAPTURECHANGED:
-        pressed.Reset();
+        pressed.reset();
         pressedAction = -1;
         return 0;
 
@@ -925,7 +2107,7 @@ static LRESULT CALLBACK proc(
         KillTimer(w,1);
 
         buttons.clear();
-        pressed.Reset();
+        pressed.reset();
 
         if (heading) DeleteObject(heading);
         if (normal) DeleteObject(normal);
@@ -1062,6 +2244,10 @@ void swvd_attach(ICoreWebView2* web) {
                 ICoreWebView2DownloadStartingEventArgs* args
             ) -> HRESULT {
 
+                BOOL canceled=FALSE;
+                if(SUCCEEDED(args->get_Cancel(&canceled))&&canceled)
+                    return S_OK;
+
                 Operation op;
 
                 if (FAILED(
@@ -1077,23 +2263,37 @@ void swvd_attach(ICoreWebView2* web) {
                             if(popup)InvalidateRect(popup,nullptr,FALSE);
                             return S_OK;
                         }).Get(),&changed);
-                downloads.insert(
-                    downloads.begin(),op
-                );
+                auto entry = std::make_shared<Entry>();
+                entry->op = op;
+
+                {
+                    std::lock_guard<std::mutex> lock(sync);
+                    downloads.insert(
+                        downloads.begin(),entry
+                    );
+
+                    // Bound terminal entries, keeping active and resumable items.
+                    for(size_t i=downloads.size(); downloads.size()>100 && i>1;) {
+                        auto item=downloads[--i];
+                        if(!item)continue;
+                        if(item->aria2){
+                            if(item->ariaStatus==4 || item->ariaStatus==5 ||
+                               item->ariaStatus==6)
+                                downloads.erase(downloads.begin()+i);
+                            continue;
+                        }
+                        if(!item->op)continue;
+                        COREWEBVIEW2_DOWNLOAD_STATE state{};
+                        BOOL resumable=FALSE;
+                        if(FAILED(item->op->get_State(&state)))continue;
+                        if(state==COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED ||
+                           (state==COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
+                            SUCCEEDED(item->op->get_CanResume(&resumable)) && !resumable))
+                            downloads.erase(downloads.begin()+i);
+                    }
+                }
 
                 args->put_Handled(TRUE);
-
-                // Bound terminal entries, keeping active and resumable items.
-                for(size_t i=downloads.size(); downloads.size()>100 && i>1;) {
-                    auto& item=downloads[--i];
-                    COREWEBVIEW2_DOWNLOAD_STATE state{};
-                    BOOL resumable=FALSE;
-                    if(FAILED(item->get_State(&state)))continue;
-                    if(state==COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED ||
-                       (state==COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
-                        SUCCEEDED(item->get_CanResume(&resumable)) && !resumable))
-                        downloads.erase(downloads.begin()+i);
-                }
 
                 if (popup)
                     InvalidateRect(

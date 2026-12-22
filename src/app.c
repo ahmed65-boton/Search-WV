@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 void swvd_show(HWND owner);
+void swvd_shutdown(void);
 #include <windowsx.h>
 #include <shellapi.h>
 #include <objbase.h>
@@ -1736,6 +1737,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
 
     svg_shutdown();
     if(gooseReady)goose_exit();
+    swvd_shutdown();
     CoUninitialize();
 
     return (int)msg.wParam;

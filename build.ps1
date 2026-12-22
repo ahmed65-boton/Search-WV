@@ -1,7 +1,8 @@
-param([string]$Project=$PSScriptRoot,[string]$WebView2SdkDir=$env:WEBVIEW2_SDK_DIR,[string]$GooseCompiler=$env:GOOSE_COMPILER,[switch]$NoLaunch,[switch]$SkipRegistration)
+param([string]$Project=$PSScriptRoot,[string]$WebView2SdkDir=$env:WEBVIEW2_SDK_DIR,[string]$GooseCompiler=$env:GOOSE_COMPILER,[string]$Aria2Path,[string]$WebView2RuntimeDir,[string]$ExportPath,[switch]$Export,[switch]$NoLaunch,[switch]$SkipRegistration)
 $ErrorActionPreference='Stop'
 $root=$PSScriptRoot
 $out=Join-Path $root 'build'
+if($Export){$NoLaunch=$true;$SkipRegistration=$true}
 $cmake=(Get-Command cmake.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if(!$cmake){
     $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -54,6 +55,30 @@ if(!$WebView2SdkDir){
 }
 if(!(Test-SearchSdk $WebView2SdkDir)){throw 'Missing WebView2 x64 SDK. Supply -WebView2SdkDir pointing to the package root.'}
 Write-Host "Goose $GooseCompiler / WebView2 $WebView2SdkDir"
+$ariaPackage=$null
+if($Aria2Path){$ariaPackage=Split-Path -Parent ([IO.Path]::GetFullPath($Aria2Path))}
+else{
+    $ariaPackage=Join-Path $out 'third_party\aria2-1.37.0-win-64bit-build1'
+    $Aria2Path=Join-Path $ariaPackage 'aria2c.exe'
+    if(!(Test-Path -LiteralPath $Aria2Path -PathType Leaf)){
+        New-Item -ItemType Directory -Force -Path $ariaPackage | Out-Null
+        $archive=Join-Path $out 'third_party\aria2-1.37.0-win-64bit-build1.zip'
+        Invoke-WebRequest -UseBasicParsing 'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip' -OutFile $archive
+        $hash=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        if($hash -ne '67D015301EEF0B612191212D564C5BB0A14B5B9C4796B76454276A4D28D9B288'){
+            Remove-Item -LiteralPath $archive -Force
+            throw 'The aria2 release archive did not match its published SHA-256.'
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $out 'third_party') -Force
+        $extracted=Join-Path $out 'third_party\aria2-1.37.0-win-64bit-build1'
+        if(!(Test-Path -LiteralPath (Join-Path $extracted 'aria2c.exe') -PathType Leaf)){
+            throw 'aria2c.exe was missing from the verified release archive.'
+        }
+        $ariaPackage=$extracted
+        $Aria2Path=Join-Path $ariaPackage 'aria2c.exe'
+    }
+}
+if(!(Test-Path -LiteralPath $Aria2Path -PathType Leaf)){throw "aria2c.exe not found: $Aria2Path"}
 $obj=Join-Path $out 'swv-native'
 $exe=Join-Path $out 'Release\Search WV.exe'
 if(Get-Process -Name 'Search WV','SearchWV' -ErrorAction SilentlyContinue){
@@ -61,7 +86,7 @@ if(Get-Process -Name 'Search WV','SearchWV' -ErrorAction SilentlyContinue){
 }
 function Build-SearchWVRelease([string]$Compiler){
     $compilerArg=if($Compiler){"-DGOOSE_COMPILER:FILEPATH=$Compiler"}else{'-DGOOSE_COMPILER:STRING=OFF'}
-    Invoke-SearchBuild -S $root -B $obj -G 'Visual Studio 17 2022' -A x64 "-DWEBVIEW2_SDK_DIR:PATH=$WebView2SdkDir" $compilerArg "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY:PATH=$out"
+    Invoke-SearchBuild -S $root -B $obj -G 'Visual Studio 17 2022' -A x64 "-DWEBVIEW2_SDK_DIR:PATH=$WebView2SdkDir" $compilerArg "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY:PATH=$out" '-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded'
     Invoke-SearchBuild --build $obj --config Release --target SearchWV --parallel 4
 }
 try{ Build-SearchWVRelease $GooseCompiler }
@@ -71,6 +96,7 @@ catch{
     Build-SearchWVRelease ''
 }
 if(!(Test-Path -LiteralPath $exe -PathType Leaf)){throw "Missing $exe"}
+Copy-Item -LiteralPath $Aria2Path -Destination (Join-Path (Split-Path $exe) 'aria2c.exe') -Force
 Write-Host "Built $exe" -ForegroundColor Green
 if(!$SkipRegistration){
     function Set-SearchWVString([string]$Subkey,[string]$Name,[string]$Value){
@@ -100,4 +126,54 @@ if(!$SkipRegistration){
         Write-Host 'Registered for HTTP and HTTPS. Windows default choices preserved.'
     }catch{Write-Warning "Browser registration failed. $($_.Exception.Message)"}
 }
-if(!$NoLaunch){Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe)}
+if($Export){
+    if(!$WebView2RuntimeDir){
+        $runtimeRoots=@("${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application","$env:ProgramFiles\Microsoft\EdgeWebView\Application")
+        $WebView2RuntimeDir=$runtimeRoots | Where-Object {Test-Path -LiteralPath $_} | ForEach-Object {
+            Get-ChildItem -LiteralPath $_ -Directory | Where-Object {Test-Path -LiteralPath (Join-Path $_.FullName 'msedgewebview2.exe')} | Sort-Object {[version]($_.Name -replace '[^0-9.].*$','')} -Descending | Select-Object -First 1 -ExpandProperty FullName
+        } | Select-Object -First 1
+    }
+    if(!$WebView2RuntimeDir -or !(Test-Path -LiteralPath (Join-Path $WebView2RuntimeDir 'msedgewebview2.exe'))){throw 'A fixed WebView2 runtime folder is required for a self-contained export. Supply -WebView2RuntimeDir.'}
+    $portableRoot=Join-Path $out 'portable'
+    $stage=Join-Path $portableRoot 'Search WV'
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    Copy-Item -LiteralPath $exe -Destination $stage
+    Copy-Item -LiteralPath (Join-Path (Split-Path $exe) 'aria2c.exe') -Destination $stage
+    $runtimeMarker=Join-Path $portableRoot '.webview-runtime-source'
+    $runtimeTarget=Join-Path $stage 'WebView2Runtime'
+    $runtimeReady=(Test-Path -LiteralPath (Join-Path $runtimeTarget 'msedgewebview2.exe')) -and
+        (Test-Path -LiteralPath $runtimeMarker) -and
+        ((Get-Content -LiteralPath $runtimeMarker -Raw).Trim() -eq [IO.Path]::GetFullPath($WebView2RuntimeDir))
+    if(!$runtimeReady){
+        if(Test-Path -LiteralPath $runtimeTarget){
+            $resolved=(Resolve-Path -LiteralPath $runtimeTarget).Path
+            if(!$resolved.StartsWith((Resolve-Path -LiteralPath $stage).Path+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Runtime staging path escaped the portable folder.'}
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+        }
+        Copy-Item -LiteralPath $WebView2RuntimeDir -Destination $runtimeTarget -Recurse
+        Set-Content -LiteralPath $runtimeMarker -Value ([IO.Path]::GetFullPath($WebView2RuntimeDir)) -Encoding UTF8
+    }
+    if($ariaPackage -and (Test-Path -LiteralPath (Join-Path $ariaPackage 'COPYING'))){
+        Copy-Item -LiteralPath (Join-Path $ariaPackage 'COPYING') -Destination (Join-Path $stage 'aria2-COPYING.txt')
+        Copy-Item -LiteralPath (Join-Path $ariaPackage 'LICENSE.OpenSSL') -Destination (Join-Path $stage 'aria2-LICENSE.OpenSSL.txt')
+        Copy-Item -LiteralPath (Join-Path $ariaPackage 'AUTHORS') -Destination (Join-Path $stage 'aria2-AUTHORS.txt')
+    }
+    $sourceArchive=Join-Path $out 'third_party\aria2-source-release-1.37.0.zip'
+    New-Item -ItemType Directory -Force -Path (Split-Path $sourceArchive) | Out-Null
+    if(!(Test-Path -LiteralPath $sourceArchive)){
+        Invoke-WebRequest -UseBasicParsing 'https://github.com/aria2/aria2/archive/refs/tags/release-1.37.0.zip' -OutFile $sourceArchive
+    }
+    Copy-Item -LiteralPath $sourceArchive -Destination (Join-Path $stage 'aria2-source-release-1.37.0.zip')
+    @'
+Search WV portable folder
+
+Run "Search WV.exe". The matching fixed WebView2 runtime and aria2c downloader are included beside it.
+Downloads are stored in the current Search WV session folder and follow the app's existing cleanup behavior.
+The aria2 source archive and license notices are included for redistribution compliance.
+'@ | Set-Content -LiteralPath (Join-Path $stage 'PORTABLE-README.txt') -Encoding UTF8
+    if(!$ExportPath){$ExportPath=Join-Path $root 'Search WV-portable.zip'}
+    $ExportPath=[IO.Path]::GetFullPath($ExportPath)
+    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $ExportPath -CompressionLevel Optimal -Force
+    Write-Host "Portable ZIP: $ExportPath" -ForegroundColor Green
+}
+elseif(!$NoLaunch){Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe)}

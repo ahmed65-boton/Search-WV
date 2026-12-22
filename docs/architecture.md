@@ -4,43 +4,46 @@
 
 ```text
 Search WV.exe
-  Win32 C shell and preferences
-  WebView2 adapter (thin C++/COM boundary)
+  Win32 C shell, tabs, settings and preferences
+  WebView2 adapter (thin C++/COM boundary, vault UI, downloads)
   Goose search-routing module, compiled to C and linked into the app
-  WebView2 Evergreen Runtime (installed/shared by Windows apps)
+  WebView2 Runtime (installed Evergreen by default; fixed runtime in a portable export)
+  aria2c.exe (download helper started from the app)
 ```
 
-The adapter is a narrow C++ layer because Microsoft's supported Win32 WebView2 interfaces are C++ COM interfaces. UI, settings, session lifecycle, and search policy remain in C/Goose. Keeping Chromium out of the installer is the main size/memory optimization; WebView2 shares the system runtime. The runtime still consumes memory while a page is open, and modern sites can be resource-heavy.
+The adapter is a narrow C++ layer because Microsoft's supported Win32 WebView2 interfaces are C++ COM interfaces. UI, settings, session lifecycle, and search policy remain in C/Goose. Keeping Chromium out of the normal build is the main size/memory optimization; WebView2 shares the system runtime. The runtime still consumes memory while a page is open, and modern sites can be resource-heavy.
 
-`CreateCoreWebView2EnvironmentWithOptions` receives a null browser-executable folder, selecting the installed Evergreen Runtime. Do not bundle the Fixed Version runtime in the normal release. A later installer should check for Evergreen and invoke Microsoft's bootstrapper if it is missing. The adapter must keep WebView2 limited to the content viewport; navigation controls remain native.
+A normal build passes a null browser-runtime folder to `CreateCoreWebView2EnvironmentWithOptions`, selecting the installed Evergreen Runtime. The `-Export` portable package copies a fixed runtime beside the app and the adapter uses it when present. A later installer should check for Evergreen and invoke Microsoft's bootstrapper if it is missing. The adapter keeps WebView2 limited to the content viewport; navigation controls and tabs remain native.
 
-WebView2 does not provide general Chrome-extension support. Any future built-in blocker or script feature must use first-party request interception or document-created scripts, make its behavior visible to the user, and avoid intercepting every resource unless necessary.
+WebView2 does not provide general Chrome-extension support. The built-in ad and tracker blocker uses first-party request interception against a fixed host list, is opt-in, and skips document navigation.
 
 ## Session data
 
-- Make a cryptographically random session ID at launch.
-- Set the WebView2 user-data folder to that session directory so cookies, local storage, HTTP cache, and downloads are temporary.
-- Use WebView2 download events to force downloads into the session Downloads folder.
-- Remove the session directory on clean exit and sweep only this application's own stale session folders at startup.
-- Persist user preferences separately. Persist credentials only with Windows Credential Manager. Do not write password values to preferences or logs.
-- “Remember accounts” requires persistent site cookies/storage, so make it an explicit setting with a clear privacy explanation. Default is session-only.
+- A cryptographically random session directory is created under the system temp folder for each launch.
+- The session folder holds the temporary Downloads directory and the private-window profile. Stale Search WV session folders are swept at startup.
+- Normal windows share a persistent WebView2 profile under LocalAppData. On closing the last normal window, browsing history, download history and disk cache are cleared; cookies and site storage persist.
+- Downloads go to the session Downloads folder by default, or to a custom persistent folder. HTTP downloads are handed to aria2c with cookies exported from the active profile.
+- Preferences live in the current user's registry. Credentials live only in Windows Credential Manager under the Search WV vault. Password values are never written to preferences or logs.
+- Private windows use their own temporary WebView2 profile in the session folder with InPrivate enabled, and skip both password managers and bookmarks.
 
-## Engine setting
+## Engine
 
-Initial available engine: **Blink — WebView2**. Do not show Gecko as selectable until a supported Windows Gecko embedding backend is actually implemented and packaged. WebView2's supported Win32 platform uses the Chromium-based Microsoft Edge engine. GeckoView is documented as an Android embedding component.
+WebView2/Blink is the only engine. There is no selectable engine backend.
 
 ## Optimization budget
 
 1. One main browser process plus WebView2's required runtime processes; do not promise a one-process browser.
-2. No bundled Chromium/CEF payload, no telemetry, no background updater in the first build.
+2. No bundled Chromium/CEF payload, no telemetry, no background updater.
 3. Create the WebView lazily, suspend inactive tabs, and avoid polling timers.
 4. Keep browser chrome native and small; avoid a second HTML UI runtime.
 5. Make cache and download lifecycle explicit and session-scoped.
+6. The Minecraft switch in Performance applies the low-memory tuning profile for use alongside games.
 
 ## Build components
 
-- `src/app.c`: C-side application state and search-provider selection.
-- `src/goose/search.goose`: Goose search URL construction prototype.
-- `src/webview2_adapter.cpp`: planned thin WebView2 C++ COM adapter; it should expose only a C ABI to `app.c`.
-
-This starter deliberately does not contain a nonfunctional fake WebView2 implementation or claim a verified Windows build.
+- `src/app.c`: Win32 shell, tabs, settings and search-provider selection.
+- `src/goose/search.goose`: Goose search URL construction; `src/search_fallback.h` is the bundled C fallback.
+- `src/webview2_adapter.cpp`: WebView2 C++ COM adapter exposing a C ABI to `app.c`.
+- `src/accounts.cpp`, `src/swv_vault_ui.cpp`: Credential Manager vault UI.
+- `src/swv_downloads.cpp`: downloads panel and aria2c handoff.
+- `src/svg_icons.cpp`, `src/assets/`: icons and app artwork.

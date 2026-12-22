@@ -2,10 +2,16 @@
 
 #include <windows.h>
 #include <WebView2.h>
+#include <string>
 
 void swvd_attach(ICoreWebView2* web);
 
 extern "C" void swvd_show(HWND owner);
+extern "C" void swvd_shutdown(void);
+
+namespace swvd {
+bool aria2_add(const std::wstring& uri,const std::wstring& target,const std::wstring& cookies);
+}
 
 template<class Controller,class Output>
 static HRESULT swvd_get_web(

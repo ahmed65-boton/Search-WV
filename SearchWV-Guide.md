@@ -1,6 +1,6 @@
 # Search WV for Windows x64
 
-Build with Windows PowerShell, Visual Studio 2022 Desktop development with C++, CMake 3.24 or newer, Goose and the WebView2 Evergreen Runtime. Run .\build.ps1 to rebuild. The script checks the previous project for Goose and WebView2 and downloads the SDK from NuGet if needed. Use -GooseCompiler and -WebView2SdkDir to specify existing paths.
+Build with Windows PowerShell, Visual Studio 2022 Desktop development with C++, CMake 3.24 or newer, Goose (optional) and the WebView2 Evergreen Runtime. Run .\build.ps1 to rebuild. The script reuses a previous build's Goose and WebView2 SDK when found and downloads missing SDK and aria2c packages. Use -GooseCompiler and -WebView2SdkDir to specify existing paths.
 
 ## Controls
 
@@ -37,13 +37,14 @@ Build with Windows PowerShell, Visual Studio 2022 Desktop development with C++, 
 7. In a disposable session, test renderer recovery and browser recovery with unsaved work closed. Check that repeated failures stop retrying.
 8. Run .\Measure-SearchWV.ps1 -Samples 10 -Details on the same pages for a before and after comparison.
 
-## In-place update
+## Build and portable export
 
-Run the combined PowerShell file from any directory. It installs the source in F:\Search WV and uses build\swv-native for CMake intermediates. The executable is build\Release\Search WV.exe. No second browser project is created. Rebuild with .\build.ps1. If Goose is missing or the initial build fails, the script uses the matching C search provider implementation. Visual Studio 2022 C++ tools, Windows SDK, CMake 3.24+ and WebView2 Evergreen Runtime are required. SDK download requires NuGet access if no suitable SDK is installed.
+Run .\build.ps1 from any directory to build Search WV. It uses build\swv-native for CMake intermediates and writes build\Release\Search WV.exe plus aria2c.exe. If Goose is missing or the initial build fails, the script uses the matching C search provider implementation. Visual Studio 2022 C++ tools, Windows SDK and CMake 3.24+ are required. The WebView2 SDK and aria2 are downloaded when not found locally.
 
-The script registers HTTP and HTTPS support for the current Windows user. It leaves the default browser selection unchanged. Use the browser menu to open Windows Default apps. Opening a registered web link starts a new window. Use -SkipRegistration to skip registration and -NoLaunch to skip startup.
+Run .\build.ps1 -Export to build and create Search WV-portable.zip. The export includes a fixed WebView2 runtime and aria2c so it can run on a Windows PC without those components preinstalled. Use -ExportPath to select another ZIP path. The package includes aria2's license notices and corresponding source archive.
 
-Only files in the embedded source manifest are updated. Unrecognized revisions of files that need replacing are preserved in a local ZIP in the project. Only matching obsolete engine headers and scripts are removed. Existing SDKs, external engine binaries, profile data, unrelated files and user downloads are not deleted by the patch. Avoid sharing private files or password exports with source code.
+The build script registers HTTP and HTTPS support for the current Windows user on a normal build. It leaves the default browser selection unchanged. Use the browser menu to open Windows Default apps. Use -SkipRegistration to skip registration and -NoLaunch to skip startup; export skips both automatically.
+
 
 ## Additional controls
 
