@@ -25,6 +25,8 @@ using std::max;
 #include <gdiplus.h>
 #include "swv_downloads.hpp"
 
+extern "C" BOOL swv_private(void);
+
 #pragma comment(lib,"gdiplus.lib")
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"ole32.lib")
@@ -275,8 +277,27 @@ enum AriaCommandKind {
     ARIA_ADD,
     ARIA_PAUSE,
     ARIA_RESUME,
-    ARIA_STOP
+    ARIA_STOP,
+    ARIA_LIMIT
 };
+
+static int speedLimitIndex=-1;
+static const DWORD speedLimits[4]={0,1024u*1024u,5u*1024u*1024u,10u*1024u*1024u};
+static const wchar_t *speedNames[4]={L"Unlimited",L"1 MB/s",L"5 MB/s",L"10 MB/s"};
+static RECT speedRect{};
+
+static int speed_index() {
+    if (speedLimitIndex<0) {
+        DWORD value=0,bytes=sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER,L"Software\\Search WV",
+                L"DownloadLimitIndex",RRF_RT_REG_DWORD,nullptr,&value,&bytes)==ERROR_SUCCESS &&
+            value<4)
+            speedLimitIndex=int(value);
+        else
+            speedLimitIndex=0;
+    }
+    return speedLimitIndex;
+}
 
 struct AriaCommand {
     AriaCommandKind kind;
@@ -343,6 +364,175 @@ static std::wstring wide_of(const std::string& value) {
     );
 
     return result;
+}
+
+static std::wstring history_file() {
+    static std::wstring cached;
+    if (!cached.empty())
+        return cached;
+
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&local)) ||
+        !local)
+        return {};
+
+    std::wstring dir = std::wstring(local)+L"\\Search WV";
+    CoTaskMemFree(local);
+    SHCreateDirectoryExW(nullptr,dir.c_str(),nullptr);
+    cached = dir+L"\\downloads.txt";
+    return cached;
+}
+
+static void split_target(
+    const std::wstring& target,
+    std::wstring& dir,std::wstring& name
+);
+
+static bool path_exists(const std::wstring& path) {
+    return !path.empty() &&
+        GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES;
+}
+
+static void load_history() {
+    std::lock_guard<std::mutex> lock(sync);
+    std::wstring file = history_file();
+    if (file.empty())
+        return;
+
+    HANDLE handle = CreateFileW(file.c_str(),GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (handle==INVALID_HANDLE_VALUE)
+        return;
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(handle,&size) || size.QuadPart<=0 ||
+        size.QuadPart>4*1024*1024) {
+        CloseHandle(handle);
+        return;
+    }
+
+    std::string raw(size_t(size.QuadPart),'\0');
+    DWORD read = 0;
+    BOOL ok = ReadFile(handle,raw.data(),DWORD(raw.size()),&read,nullptr);
+    CloseHandle(handle);
+    if (!ok || !read)
+        return;
+
+    raw.resize(read);
+    if (raw.rfind("\xEF\xBB\xBF",0)==0)
+        raw.erase(0,3);
+
+    size_t start = 0;
+    int loaded = 0;
+    while (start<raw.size() && loaded<100) {
+        size_t end = raw.find('\n',start);
+        if (end==std::string::npos)
+            end = raw.size();
+        std::string line = raw.substr(start,end-start);
+        start = end+1;
+        if (!line.empty() && line.back()=='\r')
+            line.pop_back();
+        size_t tab = line.find('\t');
+        if (tab==std::string::npos)
+            continue;
+
+        std::wstring uri = wide_of(line.substr(0,tab));
+        std::wstring target = wide_of(line.substr(tab+1));
+        if (uri.size()>8191 || target.empty() || target.find_first_of(L"\r\n\t")!=std::wstring::npos)
+            continue;
+        if (uri.rfind(L"http://",0)!=0 && uri.rfind(L"https://",0)!=0 &&
+            uri.rfind(L"ftp://",0)!=0)
+            continue;
+
+        bool duplicate = false;
+        for (const auto& existing : downloads) {
+            if (existing && existing->aria2 &&
+                existing->path==target && existing->uri==uri) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+
+        auto entry = std::make_shared<Entry>();
+        entry->aria2 = true;
+        entry->uri = uri;
+        entry->path = target;
+        split_target(target,entry->dir,entry->name);
+        if (entry->dir.empty() || entry->name.empty())
+            continue;
+
+        bool filePresent = path_exists(target);
+        bool controlPresent = path_exists(target+L".aria2");
+        entry->ariaStatus = (filePresent && !controlPresent) ? 4 : 5;
+        if (entry->ariaStatus==5)
+            entry->ariaError = L"Interrupted - resume to continue";
+        if (filePresent) {
+            WIN32_FILE_ATTRIBUTE_DATA details{};
+            if (GetFileAttributesExW(target.c_str(),
+                    GetFileExInfoStandard,&details)) {
+                LARGE_INTEGER size{};
+                size.LowPart = details.nFileSizeLow;
+                size.HighPart = (LONG)details.nFileSizeHigh;
+                entry->ariaReceived = size.QuadPart;
+                if (entry->ariaStatus==4)
+                    entry->ariaTotal = size.QuadPart;
+            }
+        }
+
+        downloads.push_back(entry);
+        ++loaded;
+    }
+}
+
+static void save_history() {
+    if (swv_private())
+        return;
+
+    std::lock_guard<std::mutex> lock(sync);
+    std::wstring file = history_file();
+    if (file.empty())
+        return;
+
+    std::string data;
+    int saved = 0;
+
+    for (const auto& entry : downloads) {
+        if (!entry || !entry->aria2 || entry->uri.empty() || entry->path.empty())
+            continue;
+        if (entry->ariaStatus==6)
+            continue;
+        if (entry->uri.find_first_of(L"\r\n\t")!=std::wstring::npos ||
+            entry->path.find_first_of(L"\r\n\t")!=std::wstring::npos)
+            continue;
+
+        if (!data.empty())
+            data += '\n';
+        data += utf8_of(entry->uri);
+        data += '\t';
+        data += utf8_of(entry->path);
+        if (++saved>=100)
+            break;
+    }
+
+    std::wstring temp = file+L".tmp";
+    HANDLE handle = CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,
+        CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (handle==INVALID_HANDLE_VALUE)
+        return;
+
+    DWORD written = 0;
+    BOOL ok = data.empty() ||
+        WriteFile(handle,data.data(),DWORD(data.size()),&written,nullptr);
+    CloseHandle(handle);
+
+    if (ok)
+        MoveFileExW(temp.c_str(),file.c_str(),
+            MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+    else
+        DeleteFileW(temp.c_str());
 }
 
 static std::string json_quote(const std::wstring& value) {
@@ -736,6 +926,17 @@ static void stop_daemon() {
     drop_daemon(true);
 }
 
+static void apply_speed_limit() {
+    if (!ariaConnect)
+        return;
+
+    DWORD limit = speedLimits[speed_index()];
+    std::string params =
+        "{\"max-overall-download-limit\":\""+std::to_string(limit)+"\"}";
+    std::string ignored;
+    rpc_call("aria2.changeGlobalOption",params,ignored);
+}
+
 static bool ensure_daemon() {
     if (ariaConnect) {
         if (ariaProcess &&
@@ -836,8 +1037,10 @@ static bool ensure_daemon() {
             Sleep(50);
         }
 
-        if (ready)
+        if (ready) {
+            apply_speed_limit();
             return true;
+        }
 
         drop_daemon(true);
     }
@@ -935,6 +1138,11 @@ static void remove_partial(const std::wstring& path) {
 
 static void process_aria_command(const AriaCommand& command) {
     EntryPtr entry = command.entry;
+
+    if (command.kind==ARIA_LIMIT) {
+        apply_speed_limit();
+        return;
+    }
 
     if (!entry)
         return;
@@ -1212,6 +1420,7 @@ static DWORD WINAPI aria_worker(LPVOID) {
             break;
 
         poll_aria();
+        save_history();
 
         bool active = false;
 
@@ -1255,6 +1464,23 @@ static bool queue_aria(const EntryPtr& entry,AriaCommandKind kind) {
         return false;
 
     ariaCommands.push_back({kind,entry});
+    SetEvent(ariaWake);
+    return true;
+}
+
+static bool queue_speed_limit() {
+    std::lock_guard<std::mutex> lock(sync);
+
+    if (!ariaWake)
+        ariaWake = CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if (!ariaWake)
+        return false;
+    if (!ariaThread)
+        ariaThread = CreateThread(nullptr,0,aria_worker,nullptr,0,nullptr);
+    if (!ariaThread)
+        return false;
+
+    ariaCommands.push_back({ARIA_LIMIT,nullptr});
     SetEvent(ariaWake);
     return true;
 }
@@ -1351,6 +1577,8 @@ extern "C" void swvd_shutdown(void) {
         ariaThread = nullptr;
     }
 
+    save_history();
+
     if (ariaWake) {
         CloseHandle(ariaWake);
         ariaWake = nullptr;
@@ -1437,6 +1665,11 @@ static void paint(HWND w) {
         dc,2,width-S(37),
         S(20),S(17),p.muted
     );
+
+    speedRect = {width-S(196),S(18),width-S(47),S(43)};
+    box(dc,speedRect,p.bg,p.border,S(12));
+    text(dc,speedRect,speedNames[speed_index()],swvSmallFont,p.muted,
+        DT_CENTER|DT_VCENTER|DT_SINGLELINE);
 
     bool ticking=GetTickCount64()<noticeTime;
     int count = int(downloads.size());
@@ -2117,6 +2350,23 @@ static LRESULT CALLBACK proc(
             r.right-S(15),r.bottom-S(15)
         };
 
+        if (PtInRect(&speedRect,pt)) {
+            int next=0;
+
+            {
+                std::lock_guard<std::mutex> lock(sync);
+                next=(speed_index()+1)%4;
+                speedLimitIndex=next;
+                DWORD value=DWORD(next);
+                RegSetKeyValueW(HKEY_CURRENT_USER,L"Software\\Search WV",
+                    L"DownloadLimitIndex",REG_DWORD,&value,sizeof(value));
+            }
+
+            queue_speed_limit();
+            InvalidateRect(w,nullptr,FALSE);
+            return 0;
+        }
+
         if (PtInRect(&close,pt))
             DestroyWindow(w);
         else if (PtInRect(&folder,pt))
@@ -2205,6 +2455,13 @@ extern "C" void swvd_show(HWND owner) {
 
     offset = 0;
     noticeTime = 0;
+
+    static bool historyLoaded = false;
+    if (!historyLoaded) {
+        historyLoaded = true;
+        if (!swv_private())
+            load_history();
+    }
 
     RECT bounds{};
     GetClientRect(browser,&bounds);

@@ -22,6 +22,7 @@ extern "C" DWORD swv_mode_flags(void);
 #include "ui.h"
 #include <vector>
 #include <cwctype>
+#include <algorithm>
 
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
@@ -53,6 +54,10 @@ struct Tab {
 
     ComPtr<ICoreWebView2NewWindowRequestedEventArgs> popup;
     ComPtr<ICoreWebView2Deferral> deferral;
+
+    ComPtr<ICoreWebView2Find> find;
+    bool findWired=false;
+    EventRegistrationToken findCountToken{},findActiveToken{};
 };
 
 static HWND parent;
@@ -90,6 +95,15 @@ static bool profileDirty=true;
 static ComPtr<ICoreWebView2Profile> sessionProfile;
 static int active=1;
 static int theme=0;
+static double zoomFactor=1.0;
+
+static void save_session();
+static bool session_url(const std::wstring& url){
+    if(url.size()>8191||url.find_first_of(L"\r\n\t")!=std::wstring::npos)return false;
+    if(url.rfind(L"https://",0)==0)return url.size()>8;
+    if(url.rfind(L"http://",0)==0)return url.size()>7;
+    return url.rfind(L"ftp://",0)==0&&url.size()>6;
+}
 
 static BOOL visible=TRUE;
 static bool closing=false;
@@ -375,8 +389,174 @@ static void update_source(const std::shared_ptr<Tab> &tab) {
 
     if(SUCCEEDED(tab->web->get_Source(&source))&&source) {
         browser_tab_source(tab->id,source);
+        if(!tab->closed) {
+            std::wstring url=source;
+            if(session_url(url))tab->lastURL=url;
+            save_session();
+        }
         CoTaskMemFree(source);
     }
+}
+
+static void save_session() {
+    if(swv_private()||closing)return;
+
+    std::wstring data;
+    int count=0;
+
+    for(auto& item:tabs) {
+        auto& t=item.second;
+        if(!t||t->closed)continue;
+
+        std::wstring url;
+        bool live=false;
+        if(t->web) {
+            LPWSTR raw=nullptr;
+            if(SUCCEEDED(t->web->get_Source(&raw))&&raw) {
+                url=raw;
+                live=true;
+                CoTaskMemFree(raw);
+            }
+        }
+        if(!live) {
+            if(!t->lastURL.empty())url=t->lastURL;
+            else url=t->pending;
+        }
+        if(!session_url(url))continue;
+
+        if(!data.empty())data+=L'\n';
+        data+=url;
+        if(++count>=32)break;
+    }
+
+    HKEY key=nullptr;
+    if(RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\Search WV",0,nullptr,0,
+        KEY_SET_VALUE,nullptr,&key,nullptr)!=ERROR_SUCCESS)return;
+
+    if(data.empty())
+        RegDeleteValueW(key,L"Session");
+    else
+        RegSetValueExW(key,L"Session",0,REG_SZ,(const BYTE*)data.c_str(),
+            DWORD((data.size()+1)*sizeof(wchar_t)));
+
+    RegCloseKey(key);
+}
+
+extern "C" int view_session_load(wchar_t *buffer,int capacity) {
+    if(!buffer||capacity<=0)return 0;
+    buffer[0]=0;
+
+    DWORD bytes=DWORD(capacity)*sizeof(wchar_t);
+    if(RegGetValueW(HKEY_CURRENT_USER,L"Software\\Search WV",L"Session",
+        RRF_RT_REG_SZ,nullptr,buffer,&bytes)!=ERROR_SUCCESS) {
+        buffer[0]=0;
+        return 0;
+    }
+
+    buffer[capacity-1]=0;
+    return int(wcslen(buffer));
+}
+
+extern "C" void view_zoom(int direction) {
+    if(direction==0)zoomFactor=1.0;
+    else if(direction>0)zoomFactor*=1.1;
+    else zoomFactor/=1.1;
+
+    if(zoomFactor<0.25)zoomFactor=0.25;
+    if(zoomFactor>5.0)zoomFactor=5.0;
+
+    if(!swv_private()) {
+        DWORD percent=DWORD(zoomFactor*100.0+0.5);
+        RegSetKeyValueW(HKEY_CURRENT_USER,L"Software\\Search WV",
+            L"ZoomPercent",REG_DWORD,&percent,sizeof(percent));
+    }
+
+    for(auto& item:tabs) {
+        auto& t=item.second;
+        if(t&&t->controller)t->controller->put_ZoomFactor(zoomFactor);
+    }
+    if(spare)spare->put_ZoomFactor(zoomFactor);
+}
+
+extern "C" void view_find(const wchar_t *term,BOOL backwards,BOOL restart) {
+    auto t=current();
+    if(!t||!t->web||closing)return;
+
+    if(!term||!*term) {
+        if(t->find)t->find->Stop();
+        if(!closing)PostMessageW(parent,SWV_FIND,0,-1);
+        return;
+    }
+
+    ComPtr<ICoreWebView2_28> web28;
+    if(FAILED(t->web.As(&web28))||!web28) {
+        PostMessageW(parent,SWV_FIND,0,-1);
+        return;
+    }
+
+    if(!t->find&&(FAILED(web28->get_Find(&t->find))||!t->find)) {
+        PostMessageW(parent,SWV_FIND,0,-1);
+        return;
+    }
+
+    if(!t->findWired) {
+        t->findWired=true;
+        t->find->add_MatchCountChanged(
+            Callback<ICoreWebView2FindMatchCountChangedEventHandler>(
+                [](ICoreWebView2Find* find,IUnknown*)->HRESULT {
+                    if(closing)return S_OK;
+                    INT32 count=0,index=-1;
+                    find->get_MatchCount(&count);
+                    find->get_ActiveMatchIndex(&index);
+                    PostMessageW(parent,SWV_FIND,WPARAM(count),LPARAM(index));
+                    return S_OK;
+                }).Get(),&t->findCountToken);
+        t->find->add_ActiveMatchIndexChanged(
+            Callback<ICoreWebView2FindActiveMatchIndexChangedEventHandler>(
+                [](ICoreWebView2Find* find,IUnknown*)->HRESULT {
+                    if(closing)return S_OK;
+                    INT32 count=0,index=-1;
+                    find->get_MatchCount(&count);
+                    find->get_ActiveMatchIndex(&index);
+                    PostMessageW(parent,SWV_FIND,WPARAM(count),LPARAM(index));
+                    return S_OK;
+                }).Get(),&t->findActiveToken);
+    }
+
+    if(restart) {
+        ComPtr<ICoreWebView2Environment15> env15;
+        ComPtr<ICoreWebView2FindOptions> options;
+        if(FAILED(env.As(&env15))||
+           FAILED(env15->CreateFindOptions(&options))||!options) {
+            PostMessageW(parent,SWV_FIND,0,-1);
+            return;
+        }
+        options->put_FindTerm(term);
+        options->put_IsCaseSensitive(FALSE);
+        options->put_ShouldHighlightAllMatches(TRUE);
+        options->put_ShouldMatchWord(FALSE);
+        options->put_SuppressDefaultFindDialog(TRUE);
+        std::weak_ptr<Tab> weak=t;
+        HRESULT hr=t->find->Start(options.Get(),
+            Callback<ICoreWebView2FindStartCompletedHandler>(
+                [weak](HRESULT hr)->HRESULT {
+                    auto tab=weak.lock();
+                    if(!tab||closing)return S_OK;
+                    if(FAILED(hr))PostMessageW(parent,SWV_FIND,0,-1);
+                    else {
+                        INT32 count=0,index=-1;
+                        if(tab->find) {
+                            tab->find->get_MatchCount(&count);
+                            tab->find->get_ActiveMatchIndex(&index);
+                        }
+                        PostMessageW(parent,SWV_FIND,WPARAM(count),LPARAM(index));
+                    }
+                    return S_OK;
+                }).Get());
+        if(FAILED(hr))PostMessageW(parent,SWV_FIND,0,-1);
+    }
+    else if(backwards)t->find->FindPrevious();
+    else t->find->FindNext();
 }
 
 static void update_title(const std::shared_ptr<Tab> &tab) {
@@ -610,8 +790,81 @@ static void complete_popup(
     }
 }
 
+static void setup_context_menu(const std::shared_ptr<Tab> &tab) {
+    if(!tab||!tab->web)return;
+    ComPtr<ICoreWebView2_15> web15;
+    if(FAILED(tab->web.As(&web15))||!web15)return;
+
+    EventRegistrationToken token{};
+    web15->add_ContextMenuRequested(
+        Callback<ICoreWebView2ContextMenuRequestedEventHandler>(
+            [](ICoreWebView2*,ICoreWebView2ContextMenuRequestedEventArgs* args)->HRESULT {
+                if(!args||closing)return S_OK;
+                ComPtr<ICoreWebView2ContextMenuTarget> target;
+                BOOL hasLink=FALSE;
+                if(FAILED(args->get_ContextMenuTarget(&target))||!target||
+                   FAILED(target->get_HasLinkUri(&hasLink))||!hasLink)
+                    return S_OK;
+                LPWSTR raw=nullptr;
+                std::wstring uri;
+                if(SUCCEEDED(target->get_LinkUri(&raw))&&raw) {
+                    uri=raw;
+                    CoTaskMemFree(raw);
+                }
+                if(uri.empty()||uri.size()>8191)return S_OK;
+
+                ComPtr<ICoreWebView2ContextMenuItemCollection> items;
+                ComPtr<ICoreWebView2Environment9> env9;
+                if(FAILED(args->get_MenuItems(&items))||!items)return S_OK;
+                if(FAILED(env.As(&env9))||!env9)return S_OK;
+
+                auto insert=[&](const wchar_t *label,UINT32 index,auto handler) {
+                    ComPtr<ICoreWebView2ContextMenuItem> item;
+                    if(FAILED(env9->CreateContextMenuItem(label,nullptr,
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,&item))||!item)
+                        return;
+                    EventRegistrationToken selected{};
+                    item->add_CustomItemSelected(
+                        Callback<ICoreWebView2CustomItemSelectedEventHandler>(handler).Get(),
+                        &selected);
+                    items->InsertValueAtIndex(index,item.Get());
+                };
+
+                insert(L"Open link in new tab",0,[uri](ICoreWebView2ContextMenuItem*,IUnknown*)->HRESULT {
+                    size_t bytes=(uri.size()+1)*sizeof(wchar_t);
+                    auto *copy=(wchar_t*)CoTaskMemAlloc(bytes);
+                    if(!copy)return S_OK;
+                    memcpy(copy,uri.c_str(),bytes);
+                    if(!PostMessageW(parent,SWV_OPEN,0,(LPARAM)copy))
+                        CoTaskMemFree(copy);
+                    return S_OK;
+                });
+                insert(L"Copy link address",1,[uri](ICoreWebView2ContextMenuItem*,IUnknown*)->HRESULT {
+                    if(OpenClipboard(parent)) {
+                        EmptyClipboard();
+                        SIZE_T bytes=(uri.size()+1)*sizeof(wchar_t);
+                        HGLOBAL memory=GlobalAlloc(GMEM_MOVEABLE,bytes);
+                        if(memory) {
+                            void *data=GlobalLock(memory);
+                            if(data) {
+                                memcpy(data,uri.c_str(),bytes);
+                                GlobalUnlock(memory);
+                                if(!SetClipboardData(CF_UNICODETEXT,memory))
+                                    GlobalFree(memory);
+                            }
+                            else GlobalFree(memory);
+                        }
+                        CloseClipboard();
+                    }
+                    return S_OK;
+                });
+                return S_OK;
+            }).Get(),&token);
+}
+
 static void setup_events(const std::shared_ptr<Tab> &tab) {
     filters::attach(tab->web.Get());
+    setup_context_menu(tab);
     extra_events(tab);
     int id=tab->id;
     EventRegistrationToken token={};
@@ -654,6 +907,7 @@ static void setup_events(const std::shared_ptr<Tab> &tab) {
                     auto entry=library_ui::read(t);
                     t->lastURL=entry.url;
                     library_ui::record(library_ui::history,entry,200);
+                    save_session();
                 }
                 if(!t->showing)suspend_tab(t);
                 return S_OK;
@@ -748,6 +1002,10 @@ static void setup_events(const std::shared_ptr<Tab> &tab) {
 
                 if(key==VK_F11)action=A_FULL;
                 else if(key==VK_ESCAPE){PostMessageW(parent,SWV_ACTION,A_STOP,0);return S_OK;}
+                else if(ctrl&&key=='F')action=A_FIND;
+                else if(ctrl&&(key==VK_OEM_PLUS||key==VK_ADD||key=='='))action=A_ZOOM_IN;
+                else if(ctrl&&(key==VK_OEM_MINUS||key==VK_SUBTRACT||key=='-'))action=A_ZOOM_OUT;
+                else if(ctrl&&(key=='0'||key==VK_NUMPAD0))action=A_ZOOM_RESET;
                 else if(ctrl&&key=='N')action=shift?A_PRIVATE:A_WINDOW;
                 else if(ctrl&&key=='H')action=A_HISTORY;
                 else if(ctrl&&key=='D')action=A_BOOKMARK;
@@ -800,6 +1058,7 @@ static void start_tab(const std::shared_ptr<Tab> &tab) {
                 }
 
                 tab->controller=created;
+                created->put_ZoomFactor(zoomFactor);
 
                 if(FAILED(created->get_CoreWebView2(&tab->web))||!tab->web) {
                     complete_popup(tab,false);
@@ -846,6 +1105,7 @@ static void start_tab(const std::shared_ptr<Tab> &tab) {
     if(spare&&!tab->popup) {
         auto cached=spare;
         spare.Reset();
+        cached->put_ZoomFactor(zoomFactor);
         attach(S_OK,cached.Get());
         return;
     }
@@ -960,6 +1220,13 @@ extern "C" BOOL view_create(HWND hwnd,const wchar_t *home) {
     }
     closing=false;
     finished=false;
+    DWORD zoomPercent=100,zoomBytes=sizeof(zoomPercent);
+    if(RegGetValueW(HKEY_CURRENT_USER,L"Software\\Search WV",L"ZoomPercent",
+        RRF_RT_REG_DWORD,nullptr,&zoomPercent,&zoomBytes)==ERROR_SUCCESS&&
+       zoomPercent>=25&&zoomPercent<=500)
+        zoomFactor=double(zoomPercent)/100.0;
+    else
+        zoomFactor=1.0;
     auto first=std::make_shared<Tab>();
     first->id=1;
     first->pending=home?home:L"about:blank";
@@ -979,6 +1246,7 @@ extern "C" void view_new_tab(int id,const wchar_t *url) {
     tabs[id]=t;
     active=id;
 
+    save_session();
     if(!request_engine(t))PostMessageW(parent,SWV_ERROR,0,0);
     refresh_visibility();
 }
@@ -1002,6 +1270,11 @@ static void release_tab(const std::shared_ptr<Tab> &tab) {
     tab->closed=true;
     complete_popup(tab,false);
 
+    if(tab->find) {
+        tab->find->Stop();
+        tab->find.Reset();
+        tab->findWired=false;
+    }
     if(tab->controller)tab->controller->Close();
 
     tab->web.Reset();
@@ -1016,6 +1289,7 @@ extern "C" void view_close_tab(int id) {
 
     release_tab(i->second);
     tabs.erase(i);
+    save_session();
 }
 
 extern "C" void view_resize(RECT r) {

@@ -25,7 +25,14 @@ typedef struct {
 
 static HWND window, address;
 static HWND newSearch;
+static HWND findBox;
+static BOOL findOpen;
+static BOOL findHasQuery;
+static int findMatches,findActive;
 static RECT newField;
+static wchar_t restoreBuffer[262144];
+static wchar_t *restoreURL[32];
+static int restoreCount;
 static HFONT bodyFont, titleFont, headingFont;
 static HBRUSH fieldBrush;
 static HICON appIcon;
@@ -74,6 +81,9 @@ static int firstTab=0;
 static int nextTabId=2;
 static BOOL privateWindow,full;
 static int scrollSettings,scrollMax;
+static void find_show(void);
+static void find_close(void);
+static void find_apply(BOOL restart,BOOL backwards);
 static int S(int n);
 static RECT R(int,int,int,int);
 static void quick_layout(void){
@@ -342,6 +352,7 @@ static void layout(void) {
     if(full){
         ZeroMemory(tabRect,sizeof(tabRect)); ZeroMemory(tabCloseRect,sizeof(tabCloseRect));
         if(address)ShowWindow(address,SW_HIDE);
+        if(findBox)ShowWindow(findBox,SW_HIDE);
         BOOL blank=tabs[activeTab].blank;
         if(newSearch){
             int width=w-S(80);if(width>S(580))width=S(580);
@@ -377,7 +388,15 @@ static void layout(void) {
             field.left+S(37), field.top+S(7),
             field.right-field.left-S(49), S(23), TRUE);
 
-        ShowWindow(address, settings ? SW_HIDE : SW_SHOW);
+        ShowWindow(address, (settings||findOpen) ? SW_HIDE : SW_SHOW);
+    }
+
+    if (findBox) {
+        int left=field.left+S(37);
+        int width=field.right-left-S(126);
+        if(width<S(80))width=S(80);
+        MoveWindow(findBox,left,field.top+S(7),width,S(23),TRUE);
+        ShowWindow(findBox,(findOpen&&!settings)?SW_SHOW:SW_HIDE);
     }
 
     if (settings) {
@@ -745,7 +764,20 @@ static void paint(HWND hwnd, HDC dc) {
     icon_button(dc,A_SETTINGS,SVG_SETTINGS);
 
     rounded(dc,field,c.field,c.border,18);
-    if(!settings&&!tabs[activeTab].blank)text(dc,hit[A_INFO],L"\x24D8",bodyFont,c.accent,DT_CENTER);
+    if(findOpen&&!settings) {
+        svg_draw(dc,SVG_SEARCH,field.left+S(11),field.top+S(8),S(18),c.accent);
+        if(findHasQuery) {
+            wchar_t statusText[64]=L"";
+            if(findMatches>0)
+                swprintf_s(statusText,64,L"%d / %d",
+                    findActive>=0?findActive+1:1,findMatches);
+            else
+                wcscpy_s(statusText,64,L"No results");
+            text(dc,R(field.right-S(122),field.top,S(104),S(35)),
+                statusText,bodyFont,findMatches>0?c.muted:c.accent,DT_RIGHT);
+        }
+    }
+    else if(!settings&&!tabs[activeTab].blank)text(dc,hit[A_INFO],L"\x24D8",bodyFont,c.accent,DT_CENTER);
     else svg_draw(dc,SVG_SEARCH,field.left+S(11),field.top+S(8),S(18),c.muted);
 
     RECT viewport={0,S(86),r.right,r.bottom};
@@ -884,6 +916,13 @@ void browser_source(const wchar_t *url) {
 
 static void toggle_settings(BOOL on) {
     scrollSettings=0;
+    if(on&&findOpen) {
+        findOpen=FALSE;
+        findHasQuery=FALSE;
+        findMatches=0;
+        view_find(L"",FALSE,TRUE);
+        if(findBox)ShowWindow(findBox,SW_HIDE);
+    }
     settings = on;
     performancePage=FALSE;
     hot = A_NONE;
@@ -901,18 +940,28 @@ static void toggle_full(void) {
         if(settings)toggle_settings(FALSE);
         MONITORINFO m={sizeof(m)};
         if(!GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&m))return;
-        GetWindowPlacement(window,&placement);
+        ZeroMemory(&placement,sizeof(placement));
+        placement.length=sizeof(placement);
+        if(!GetWindowPlacement(window,&placement))return;
         oldStyle=GetWindowLongPtrW(window,GWL_STYLE);
-        if(IsZoomed(window))ShowWindow(window,SW_RESTORE);
+        if(IsZoomed(window)||IsIconic(window))ShowWindow(window,SW_RESTORE);
         full=TRUE;
-        SetWindowLongPtrW(window,GWL_STYLE,oldStyle&~(WS_THICKFRAME|WS_MAXIMIZE|WS_MINIMIZE));
+        SetWindowLongPtrW(window,GWL_STYLE,
+            (oldStyle&~(WS_THICKFRAME|WS_CAPTION|WS_SYSMENU|WS_MAXIMIZE|WS_MINIMIZE|
+                        WS_MAXIMIZEBOX|WS_MINIMIZEBOX))|WS_POPUP|WS_VISIBLE);
         RECT r=m.rcMonitor;
-        SetWindowPos(window,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_FRAMECHANGED);
+        SetWindowPos(window,HWND_TOPMOST,r.left,r.top,
+            r.right-r.left,r.bottom-r.top,
+            SWP_FRAMECHANGED|SWP_SHOWWINDOW);
+        SetForegroundWindow(window);
     }else{
         full=FALSE;
         SetWindowLongPtrW(window,GWL_STYLE,oldStyle);
+        SetWindowPos(window,HWND_NOTOPMOST,0,0,0,0,
+            SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
         SetWindowPlacement(window,&placement);
-        SetWindowPos(window,NULL,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER);
+        SetWindowPos(window,HWND_NOTOPMOST,0,0,0,0,
+            SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     }
     layout();InvalidateRect(window,NULL,FALSE);
     if(tabs[activeTab].blank&&newSearch)SetFocus(newSearch);else view_focus();
@@ -940,6 +989,14 @@ static void tab_select(int index) {
     if(full)toggle_full();
     if(index<0||index>=tabCount)return;
 
+    if(findOpen) {
+        findOpen=FALSE;
+        findHasQuery=FALSE;
+        findMatches=0;
+        findActive=-1;
+        view_find(L"",FALSE,TRUE);
+        if(findBox)ShowWindow(findBox,SW_HIDE);
+    }
     activeTab=index;
 
     settings=FALSE;
@@ -1066,9 +1123,18 @@ static void action(int a) {
         if(*target){open_page(target);view_focus();}
         return;
     }
-    if(full&&(a==A_SETTINGS||a==A_HOME||a==A_FOCUS))toggle_full();
+    if(full&&(a==A_SETTINGS||a==A_HOME||a==A_FOCUS||a==A_FIND))toggle_full();
     if(a==A_FULL){toggle_full();return;}
-    if(a==A_STOP){if(full)toggle_full();else if(tabs[activeTab].busy)view_stop();return;}
+    if(a==A_FIND){find_show();return;}
+    if(a==A_ZOOM_IN){view_zoom(1);return;}
+    if(a==A_ZOOM_OUT){view_zoom(-1);return;}
+    if(a==A_ZOOM_RESET){view_zoom(0);return;}
+    if(a==A_STOP){
+        if(findOpen)find_close();
+        else if(full)toggle_full();
+        else if(tabs[activeTab].busy)view_stop();
+        return;
+    }
     if(a>=A_MENU&&a<=A_BOOKS){
         if(a==A_INFO&&(settings||tabs[activeTab].blank)){SetFocus(address);return;}
         POINT pt={hit[a==A_INFO?A_INFO:A_MENU].left,S(80)};
@@ -1165,11 +1231,12 @@ static void action(int a) {
         break;
     case A_HOME:
         if(settings)toggle_settings(FALSE);
+        if(findOpen)find_close();
         open_page(L"about:blank");
         break;
     case A_DOWNLOAD:
         /* SWVD_TOOLBAR_V1 */
-        swvd_show(GetActiveWindow());
+        swvd_show(window);
         break;
     case A_SETTINGS: toggle_settings(!settings); break;
     case A_MINIMIZE: ShowWindow(window,SW_MINIMIZE); break;
@@ -1210,6 +1277,22 @@ static void action(int a) {
         if(settings) toggle_settings(FALSE);
         SetFocus(address);
         SendMessageW(address,EM_SETSEL,0,-1);
+        break;
+
+    case A_FIND:
+        find_show();
+        break;
+
+    case A_ZOOM_IN:
+        view_zoom(1);
+        break;
+
+    case A_ZOOM_OUT:
+        view_zoom(-1);
+        break;
+
+    case A_ZOOM_RESET:
+        view_zoom(0);
         break;
     }
 }
@@ -1255,6 +1338,66 @@ static LRESULT CALLBACK address_proc(
 
     if(msg==WM_CHAR && wp==VK_RETURN) return 0;
 
+    return DefSubclassProc(hwnd,msg,wp,lp);
+}
+
+static void find_apply(BOOL restart,BOOL backwards) {
+    wchar_t text[512]={0};
+    if(findBox)GetWindowTextW(findBox,text,512);
+    findHasQuery=text[0]!=0;
+    if(!findHasQuery) {
+        findMatches=0;
+        findActive=-1;
+    }
+    view_find(findHasQuery?text:L"",backwards,restart);
+    InvalidateRect(window,&field,FALSE);
+}
+
+static void find_show(void) {
+    if(tabs[activeTab].blank)return;
+    if(settings)toggle_settings(FALSE);
+    findOpen=TRUE;
+    layout();
+    if(findBox) {
+        ShowWindow(findBox,SW_SHOW);
+        SetFocus(findBox);
+        SendMessageW(findBox,EM_SETSEL,0,-1);
+        wchar_t text[512]={0};
+        GetWindowTextW(findBox,text,512);
+        if(text[0])find_apply(TRUE,FALSE);
+    }
+    InvalidateRect(window,&field,FALSE);
+}
+
+static void find_close(void) {
+    if(!findOpen)return;
+    findOpen=FALSE;
+    findHasQuery=FALSE;
+    findMatches=0;
+    findActive=-1;
+    view_find(L"",FALSE,TRUE);
+    if(findBox)ShowWindow(findBox,SW_HIDE);
+    layout();
+    InvalidateRect(window,&field,FALSE);
+    if(tabs[activeTab].blank&&newSearch)SetFocus(newSearch);else view_focus();
+}
+
+static LRESULT CALLBACK find_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,
+    UINT_PTR id,DWORD_PTR data) {
+    (void)id; (void)data;
+    if(msg==WM_KEYDOWN) {
+        if(wp==VK_RETURN) {
+            wchar_t text[512]={0};
+            GetWindowTextW(findBox,text,512);
+            if(text[0])find_apply(FALSE,(GetKeyState(VK_SHIFT)&0x8000)!=0);
+            return 0;
+        }
+        if(wp==VK_ESCAPE) {
+            find_close();
+            return 0;
+        }
+    }
+    if(msg==WM_CHAR && (wp==VK_RETURN||wp==VK_ESCAPE))return 0;
     return DefSubclassProc(hwnd,msg,wp,lp);
 }
 
@@ -1386,6 +1529,30 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             SendMessageW(newSearch,EM_SETLIMITTEXT,8191,0);
             SetWindowSubclass(newSearch,address_proc,2,0);
         }
+
+        findBox=CreateWindowExW(0,L"EDIT",L"",
+            WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL|ES_LEFT,
+            0,0,0,0,hwnd,NULL,GetModuleHandleW(NULL),NULL);
+
+        if(findBox) {
+            SendMessageW(findBox,WM_SETFONT,(WPARAM)bodyFont,TRUE);
+            SendMessageW(findBox,EM_SETLIMITTEXT,511,0);
+            SendMessageW(findBox,EM_SETCUEBANNER,TRUE,(LPARAM)L"Find in page");
+            SetWindowSubclass(findBox,find_proc,3,0);
+        }
+
+        if(restoreCount>0) {
+            tabCount=restoreCount;
+            nextTabId=restoreCount+1;
+            activeTab=0;
+            for(int i=0;i<restoreCount;i++) {
+                ZeroMemory(&tabs[i],sizeof(TabModel));
+                tabs[i].id=i+1;
+                tabs[i].blank=FALSE;
+                wcsncpy_s(tabs[i].title,128,restoreURL[i],_TRUNCATE);
+            }
+        }
+
         cue();
         layout();
         return 0;
@@ -1553,6 +1720,28 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             }
         return 0;
 
+    case SWV_FIND:
+        findMatches=(int)wp;
+        findActive=(int)lp;
+        if(window)InvalidateRect(window,&field,FALSE);
+        return 0;
+
+    case SWV_OPEN: {
+        wchar_t *url=(wchar_t*)lp;
+        if(url) {
+            browser_open(url);
+            CoTaskMemFree(url);
+        }
+        return 0;
+    }
+
+    case WM_COMMAND:
+        if((HWND)lp==findBox && HIWORD(wp)==EN_CHANGE) {
+            find_apply(TRUE,FALSE);
+            return 0;
+        }
+        break;
+
     case SWV_RECOVER:view_recover((int)wp,(int)lp);return 0;
     case SWV_FINALIZE:view_finish_close();return 0;
     case SWV_NOTICE:
@@ -1608,6 +1797,33 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
 
     svg_init();
 
+    wchar_t launchUrl[8192]={0};
+    {
+        int argc=0;
+        LPWSTR *args=CommandLineToArgvW(GetCommandLineW(),&argc);
+        if(args&&argc==2&&wcslen(args[1])<8192&&
+           (!_wcsnicmp(args[1],L"https://",8)||!_wcsnicmp(args[1],L"http://",7)))
+            wcscpy_s(launchUrl,8192,args[1]);
+        if(args)LocalFree(args);
+    }
+
+    restoreCount=0;
+    if(!privateWindow) {
+        if(view_session_load(restoreBuffer,262144)>0) {
+            wchar_t *p=restoreBuffer;
+            while(*p&&restoreCount<32) {
+                wchar_t *line=p;
+                while(*p&&*p!=L'\n')++p;
+                if(*p)*p++=0;
+                if(*line&&wcslen(line)<8192&&
+                   (!_wcsnicmp(line,L"https://",8)||
+                    !_wcsnicmp(line,L"http://",7)||
+                    !_wcsnicmp(line,L"ftp://",6)))
+                    restoreURL[restoreCount++]=line;
+            }
+        }
+    }
+
     WNDCLASSW wc={0};
     wc.lpfnWndProc=proc;
     wc.hInstance=instance;
@@ -1661,17 +1877,24 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
 
     SetTimer(hwnd,SWV_ADAPTIVE_TIMER,5000,NULL);
 
-    if(!view_create(hwnd,L"about:blank"))
+    if(restoreCount>0) {
+        if(!view_create(hwnd,restoreURL[0]))
+            PostMessageW(hwnd,SWV_ERROR,0,0);
+        for(int i=1;i<restoreCount;i++)
+            view_new_tab(tabs[i].id,restoreURL[i]);
+        view_select_tab(tabs[activeTab].id);
+    } else if(!view_create(hwnd,L"about:blank"))
         PostMessageW(hwnd,SWV_ERROR,0,0);
 
     layout();InvalidateRect(hwnd,NULL,FALSE);
-    int argc=0;
-    LPWSTR *args=CommandLineToArgvW(GetCommandLineW(),&argc);
-    if(args&&argc==2&&wcslen(args[1])<8192&&
-       (!_wcsnicmp(args[1],L"https://",8)||!_wcsnicmp(args[1],L"http://",7))){
-        SetWindowTextW(address,args[1]);open_page(args[1]);view_focus();
-    }else if(!IsIconic(hwnd))SetFocus(newSearch?newSearch:address);
-    if(args)LocalFree(args);
+    if(launchUrl[0]&&restoreCount>0) {
+        browser_open(launchUrl);
+    } else if(launchUrl[0]) {
+        SetWindowTextW(address,launchUrl);open_page(launchUrl);view_focus();
+    } else if(!IsIconic(hwnd)) {
+        if(restoreCount>0)view_focus();
+        else SetFocus(newSearch?newSearch:address);
+    }
     MSG msg={0};
 
     while(GetMessageW(&msg,NULL,0,0)>0) {
@@ -1707,6 +1930,26 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
 
             if(ctrl && msg.wParam=='L') {
                 action(A_FOCUS);
+                continue;
+            }
+
+            if(ctrl && msg.wParam=='F') {
+                action(A_FIND);
+                continue;
+            }
+
+            if(ctrl && (msg.wParam==VK_OEM_PLUS||msg.wParam==VK_ADD||msg.wParam=='=')) {
+                action(A_ZOOM_IN);
+                continue;
+            }
+
+            if(ctrl && (msg.wParam==VK_OEM_MINUS||msg.wParam==VK_SUBTRACT||msg.wParam=='-')) {
+                action(A_ZOOM_OUT);
+                continue;
+            }
+
+            if(ctrl && (msg.wParam=='0'||msg.wParam==VK_NUMPAD0)) {
+                action(A_ZOOM_RESET);
                 continue;
             }
 

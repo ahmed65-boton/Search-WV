@@ -14,7 +14,7 @@ A lightweight Windows browser project named Search WV, inspired by the MIT-licen
 
 ## Current state
 
-Search WV has a Win32 C shell and WebView2 adapter with native tabs (up to 128 per window, pinning, reordering, muting), bookmarks, history, new-tab shortcuts, private windows, downloads with pause/resume/stop, a Windows Credential Manager password vault, an optional WebView2 password manager, site permissions, opt-in ad/tracker blocking, renderer/browser recovery, persistent downloads and performance preferences. The manual verification checklist is below.
+Search WV has a Win32 C shell and WebView2 adapter with native tabs (up to 128 per window, pinning, reordering, muting), bookmarks, history, new-tab shortcuts, private windows, find in page, zoom controls, startup tab restore, downloads with pause/resume/stop, speed limits and persistent history, a Windows Credential Manager password vault, an optional WebView2 password manager, site permissions, opt-in ad/tracker blocking, renderer/browser recovery and performance preferences. The manual verification checklist is below.
 
 ## Controls
 
@@ -25,14 +25,19 @@ Search WV has a Win32 C shell and WebView2 adapter with native tabs (up to 128 p
 | Open and remove bookmarks | Ctrl+Shift+B |
 | Window history | Ctrl+H |
 | Reopen last closed page | Ctrl+Shift+T |
-| Enter or leave fullscreen | F11 |
+| Find in page | Ctrl+F (type to search, Enter/Shift+Enter next/previous, Esc close) |
+| Page zoom | Ctrl++ / Ctrl+- / Ctrl+0 to reset |
+| Enter or leave fullscreen | F11 or Esc |
 | Stop loading | Click the X in place of Reload or press Esc |
 | Move, mute or close a tab | Drag and drop, right-click, or middle-click |
+| Link actions | Right-click a link for Open link in new tab and Copy link address |
 | Site information and permissions | Click the information icon on the address bar |
 | Password mode, bookmarks, windows and history | Click the three dots beside Downloads |
 
 Additional controls:
 
+- Fullscreen removes the title bar, toolbar and window borders, places the window above the taskbar on the active monitor, and sizes the page to the full monitor area. F11 or Esc restores the original position, size and maximized state. Ctrl+F or navigation actions leave fullscreen when the toolbar is needed.
+- Normal windows save up to 32 open web tab URLs and restore them on the next launch, in tab-ID order (custom dragged order is not saved). An explicit URL argument opens in a new tab alongside the restored session. Private windows are neither saved nor restored. Only URLs are restored; forms and back/forward history are not. The session list is stored in `HKCU\Software\Search WV\Session`.
 - Right-click a tab to pin or unpin it for the current window. Pins stay together on the left. Use All tabs in the three-dot menu for hidden tabs. A window supports 128 tabs.
 - Open a page, choose Customize new tab shortcuts and assign a slot. The six slots are stored per Windows user. Use the same menu to remove one.
 - Manage Windows passkeys launches the Windows Settings page where available. Search WV does not import passkeys.
@@ -47,12 +52,15 @@ Additional controls:
 - Per download, `aria2.addUri` receives `dir`, `out` and `header` (cookies exported from the active WebView2 profile) options.
 - Downloads panel controls map to real aria2 RPC controls: Pause (`aria2.forcePause`), Resume (`aria2.unpause`; an interrupted/error transfer is re-added with continue enabled), Stop (`aria2.forceRemove` plus `aria2.removeDownloadResult`, deleting the partial file and its `.aria2` control file). Completed files remain openable with Open file / Show folder.
 - Status values shown: queued, active, paused, complete, error/interrupted (resumable) and canceled.
+- The speed button in the Downloads header cycles Unlimited, 1 MB/s, 5 MB/s and 10 MB/s and applies `aria2.changeGlobalOption` (`max-overall-download-limit`). The choice is stored in `HKCU\Software\Search WV\DownloadLimitIndex`.
+- aria2-managed download history is stored locally in `%LOCALAPPDATA%\Search WV\downloads.txt` (URI and target path only, not cookies). Completed entries remain listed after restart. Interrupted transfers can be resumed and continue from the existing partial file and `.aria2` control file. Cookies are not persisted, so authenticated downloads may need to be started again after restart. Private windows do not load or write this file, and WebView2 fallback downloads remain session-only.
 - Supported aria2 URI schemes are `http://`, `https://` and `ftp://`. If `aria2c.exe` is missing or the URI is unsupported, the app falls back to WebView2's own downloader.
 
 ## Data and recovery
 
 - Normal windows share a WebView2 profile under LocalAppData. Browsing history, download history and disk cache are scheduled for clearing when the last normal browsing window closes. Cookies and site storage persist. An abnormal exit can leave data behind.
 - Window history and recently closed URLs are held in memory, up to 200 and 24 entries respectively. Reopening a tab navigates to its URL. Forms, POST requests and page state are not restored. Bookmarks persist in the current user's registry under `Software\Search WV\Bookmarks`.
+- Normal windows persist open tab URLs under `Software\Search WV\Session` for startup restore. Page zoom is stored as `ZoomPercent` (25% to 500%) and applies to tabs in the current session. Find in page uses WebView2's native Find API and stops highlighting when closed or when switching tabs.
 - Private windows use a separate temporary WebView2 folder and request InPrivate mode. They skip both password managers and bookmarks. Downloads use the same Windows Downloads folder (or chosen folder). A crash may leave temporary browser-profile files until a subsequent session.
 - Downloads default to the Windows Downloads folder; files saved to a custom folder remain there. Stale session folders owned by Search WV are swept at startup.
 - The existing Search WV vault is the default. To use WebView2's password prompts, choose WebView2 password prompts in the three-dot menu and restart all windows. The separate WebView2 store handles supported save, update and autofill flows. Existing vault entries stay in the vault. Switching managers does not transfer or delete entries.
@@ -99,7 +107,7 @@ Search WV.exe
   aria2c.exe (single download service started on demand)
 ```
 
-The adapter is a narrow C++ layer because Microsoft's supported Win32 WebView2 interfaces are C++ COM interfaces. UI, settings, session lifecycle, and search policy remain in C/Goose. Keeping Chromium out of the normal build is the main size/memory optimization; WebView2 shares the system runtime. The runtime still consumes memory while a page is open, and modern sites can be resource-heavy.
+The adapter is a narrow C++ layer because Microsoft's supported Win32 WebView2 interfaces are C++ COM interfaces. UI, settings, session lifecycle, and search policy remain in C/Goose. The project intentionally stays C plus the C++ WebView2 adapter rather than rewriting working code in one language; Goose remains optional and builds fall back to the bundled C search implementation. Keeping Chromium out of the normal build is the main size/memory optimization; WebView2 shares the system runtime. The runtime still consumes memory while a page is open, and modern sites can be resource-heavy.
 
 A normal build passes a null browser-runtime folder to `CreateCoreWebView2EnvironmentWithOptions`, selecting the installed Evergreen Runtime. The `-Export` portable package copies a fixed runtime beside the app and the adapter uses it when present. A later installer should check for Evergreen and invoke Microsoft's bootstrapper if it is missing. The adapter keeps WebView2 limited to the content viewport; navigation controls and tabs remain native.
 
@@ -140,7 +148,7 @@ WebView2/Blink is the only browser engine. There is no engine selector and no bu
 - `src/goose/search.goose`: Goose search URL construction; `src/search_fallback.h` is the bundled C fallback.
 - `src/webview2_adapter.cpp`: WebView2 C++ COM adapter exposing a C ABI to `app.c`.
 - `src/accounts.cpp`, `src/swv_vault_ui.cpp`: Credential Manager vault UI.
-- `src/swv_downloads.cpp`: downloads panel, single aria2c RPC service (pause/resume/stop) and WebView2 fallback entries.
+- `src/swv_downloads.cpp`: downloads panel, single aria2c RPC service (pause/resume/stop, speed limit), persisted history and WebView2 fallback entries.
 - `src/svg_icons.cpp`, `src/assets/`: icons and app artwork.
 
 ## Build and portable export
@@ -167,14 +175,15 @@ Requirements: Visual Studio 2022 C++ tools, Windows SDK and CMake 3.24+. The bui
 
 ## Windows verification checklist
 
-1. Start two normal windows. Open an HTTPS page in each, drag tabs, mute a playing tab, stop a load and use F11 twice.
-2. Bookmark a disposable test page. Close it, reopen with Ctrl+Shift+T, then check Ctrl+H. Restart and verify only the bookmark persists in these menus.
-3. Start a private window. Confirm your normal website session is absent and the saved vault is unavailable. Close it and check temporary folder cleanup.
-4. Change one permission on a test site and restore Ask again. Check a known working Windows Hello sign-in separately from password autofill.
-5. Use a test account to verify the chosen password manager. Verify automatic saving and updating only after opting in and restarting.
-6. Finish a test download, close a popup, then switch tabs. Check background suspension in Performance after the idle delay. Also verify Pause, Resume and Stop in the Downloads panel and that Stop removes the partial file and `.aria2` control file.
-7. In a disposable session, test renderer recovery and browser recovery with unsaved work closed. Check that repeated failures stop retrying.
-8. Run `.\SearchWV.ps1 -Measure -Samples 10 -Details` on the same pages for a before and after comparison.
+1. Start two normal windows. Open an HTTPS page in each, drag tabs, mute a playing tab, stop a load and use F11 twice. Confirm fullscreen covers the taskbar and restores the previous window position and maximized state.
+2. Press Ctrl+F, search for text, use Enter and Shift+Enter, then close with Esc. Use Ctrl++ , Ctrl+- and Ctrl+0 to verify zoom and persistence after restart. Right-click a link and check Open link in new tab and Copy link address.
+3. Bookmark a disposable test page. Close it, reopen with Ctrl+Shift+T, then check Ctrl+H. Restart and verify bookmarks and open tab URLs restore, while private windows remain unrecorded.
+4. Start a private window. Confirm your normal website session is absent and the saved vault is unavailable. Close it and check temporary folder cleanup.
+5. Change one permission on a test site and restore Ask again. Check a known working Windows Hello sign-in separately from password autofill.
+6. Use a test account to verify the chosen password manager. Verify automatic saving and updating only after opting in and restarting.
+7. Finish a test download, close a popup, then switch tabs. Check background suspension in Performance after the idle delay. Also verify Pause, Resume and Stop in the Downloads panel, cycle the speed limit button, restart and check completed history and interrupted resume. Stop must remove the partial file and `.aria2` control file.
+8. In a disposable session, test renderer recovery and browser recovery with unsaved work closed. Check that repeated failures stop retrying.
+9. Run `.\SearchWV.ps1 -Measure -Samples 10 -Details` on the same pages for a before and after comparison.
 
 ## Privacy behavior
 
