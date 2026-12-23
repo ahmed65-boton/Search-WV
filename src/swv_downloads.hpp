@@ -10,6 +10,7 @@ extern "C" void swvd_show(HWND owner);
 extern "C" void swvd_shutdown(void);
 
 namespace swvd {
+void track_web(ICoreWebView2DownloadOperation* op);
 bool aria2_add(const std::wstring& uri,const std::wstring& target,const std::wstring& cookies);
 }
 

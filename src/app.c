@@ -593,12 +593,12 @@ static void paint_settings(HDC dc) {
     svg_draw(dc,SVG_FOLDER,x+S(16),S(421),S(20),c.accent);
 
     text(dc,R(x+S(45),S(411),w-S(230),S(38)),
-        folder[0] ? folder : L"Temporary session folder",
+        folder[0] ? folder : L"Windows Downloads folder",
         bodyFont,c.text,DT_LEFT);
 
     text(dc,R(x+S(16),S(452),w-S(210),S(28)),
-        folder[0] ? L"Files are retained in your chosen folder." :
-                    L"Temporary downloads are removed after the session.",
+        folder[0] ? L"Files are saved in your chosen folder." :
+                    L"Files are saved in your Windows Downloads folder.",
         bodyFont,c.muted,DT_LEFT);
 
     rounded(dc,hit[A_FOLDER],
@@ -606,7 +606,7 @@ static void paint_settings(HDC dc) {
 
     text(dc,hit[A_FOLDER],L"Choose folder",titleFont,c.text,DT_CENTER);
 
-    text(dc,hit[A_RESET],L"Use temporary folder",
+    text(dc,hit[A_RESET],L"Use default folder",
         bodyFont,hot==A_RESET?c.text:c.muted,DT_CENTER);
 
     rounded(dc,hit[A_ACCOUNTS],

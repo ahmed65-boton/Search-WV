@@ -8,43 +8,179 @@ A lightweight Windows browser project named Search WV, inspired by the MIT-licen
 - Small enough to browse alongside games such as Roblox and Minecraft.
 - A native Win32 shell and small C core, with Goose source for the search-routing logic.
 - Google by default; DuckDuckGo can be selected in Preferences.
-- Downloads are routed to a unique temporary session directory and handed to aria2c, with cookies copied from the active WebView2 profile.
+- Downloads are saved to the Windows Downloads folder by default (or a chosen persistent folder) and managed by a single aria2c service, with cookies copied from the active WebView2 profile and pause, resume and stop controls in the Downloads panel.
 - Tabs stay suspended when idle; the Minecraft switch in Performance applies a low-memory profile; the interface stays minimal.
 - Avoid a bundled browser engine in a normal build. The default Windows engine is Microsoft's WebView2 (Blink/Chromium), using the installed Evergreen Runtime.
 
-## WebView2 choices
+## Current state
 
-- **Runtime:** Evergreen is the default. The app passes a null browser-runtime folder to WebView2, selecting the installed Evergreen Runtime; Microsoft recommends Evergreen for most apps because it updates automatically and is shared. A portable export made with `.\build.ps1 -Export` can include a fixed WebView2 runtime for PCs without Evergreen. A future installer should use the Evergreen bootstrapper or detect the missing runtime and offer its installation.
+Search WV has a Win32 C shell and WebView2 adapter with native tabs (up to 128 per window, pinning, reordering, muting), bookmarks, history, new-tab shortcuts, private windows, downloads with pause/resume/stop, a Windows Credential Manager password vault, an optional WebView2 password manager, site permissions, opt-in ad/tracker blocking, renderer/browser recovery, persistent downloads and performance preferences. The manual verification checklist is below.
+
+## Controls
+
+| Action | Control |
+| --- | --- |
+| New window or private window | Ctrl+N or Ctrl+Shift+N |
+| Bookmark current page or remove it | Ctrl+D |
+| Open and remove bookmarks | Ctrl+Shift+B |
+| Window history | Ctrl+H |
+| Reopen last closed page | Ctrl+Shift+T |
+| Enter or leave fullscreen | F11 |
+| Stop loading | Click the X in place of Reload or press Esc |
+| Move, mute or close a tab | Drag and drop, right-click, or middle-click |
+| Site information and permissions | Click the information icon on the address bar |
+| Password mode, bookmarks, windows and history | Click the three dots beside Downloads |
+
+Additional controls:
+
+- Right-click a tab to pin or unpin it for the current window. Pins stay together on the left. Use All tabs in the three-dot menu for hidden tabs. A window supports 128 tabs.
+- Open a page, choose Customize new tab shortcuts and assign a slot. The six slots are stored per Windows user. Use the same menu to remove one.
+- Manage Windows passkeys launches the Windows Settings page where available. Search WV does not import passkeys.
+- Block ads and trackers starts off. This local filter covers selected advertising and analytics hosts and their subdomains. It skips document navigation, has no cosmetic rules, and does not guarantee removal of all ads. Toggle it in the three-dot menu and reload the page. A site may depend on a blocked service.
+- Settings support the wheel and arrow or page keys. Background tabs now suspend instead of being discarded by URL. Older Recycle settings use Suspend. The recent-tabs preference keeps selected recent tabs awake unless conservation mode is active.
+
+## Downloads and aria2
+
+- Default download folder: the Windows Downloads folder (`FOLDERID_Downloads`), with a fallback to `%USERPROFILE%\Downloads`. A custom persistent folder can still be chosen in Settings (stored in `HKCU\Software\Search WV\DownloadFolder`).
+- A single hidden `aria2c.exe` JSON-RPC service is started on demand and bound to localhost with a random per-session secret. It is passed `--stop-with-process=<Search WV pid>` so it exits with the app.
+- The service uses the requested transfer flags: `-c -x 16 -s 16 -k 1M --max-tries=0 --retry-wait=3`.
+- Per download, `aria2.addUri` receives `dir`, `out` and `header` (cookies exported from the active WebView2 profile) options.
+- Downloads panel controls map to real aria2 RPC controls: Pause (`aria2.forcePause`), Resume (`aria2.unpause`; an interrupted/error transfer is re-added with continue enabled), Stop (`aria2.forceRemove` plus `aria2.removeDownloadResult`, deleting the partial file and its `.aria2` control file). Completed files remain openable with Open file / Show folder.
+- Status values shown: queued, active, paused, complete, error/interrupted (resumable) and canceled.
+- Supported aria2 URI schemes are `http://`, `https://` and `ftp://`. If `aria2c.exe` is missing or the URI is unsupported, the app falls back to WebView2's own downloader.
+
+## Data and recovery
+
+- Normal windows share a WebView2 profile under LocalAppData. Browsing history, download history and disk cache are scheduled for clearing when the last normal browsing window closes. Cookies and site storage persist. An abnormal exit can leave data behind.
+- Window history and recently closed URLs are held in memory, up to 200 and 24 entries respectively. Reopening a tab navigates to its URL. Forms, POST requests and page state are not restored. Bookmarks persist in the current user's registry under `Software\Search WV\Bookmarks`.
+- Private windows use a separate temporary WebView2 folder and request InPrivate mode. They skip both password managers and bookmarks. Downloads use the same Windows Downloads folder (or chosen folder). A crash may leave temporary browser-profile files until a subsequent session.
+- Downloads default to the Windows Downloads folder; files saved to a custom folder remain there. Stale session folders owned by Search WV are swept at startup.
+- The existing Search WV vault is the default. To use WebView2's password prompts, choose WebView2 password prompts in the three-dot menu and restart all windows. The separate WebView2 store handles supported save, update and autofill flows. Existing vault entries stay in the vault. Switching managers does not transfer or delete entries.
+- Saved passwords are stored only in Windows Credential Manager under the Search WV vault, never in a plaintext file. Preferences live in the current user's registry.
+- The site panel shows the origin and URL scheme. It does not inspect the full certificate chain. For HTTPS pages, select Ask again, Allow or Block for camera, microphone, location and notifications.
+- A renderer exit triggers reload. On a browser process exit the app rebuilds the controls from the last recorded web URLs, opening background pages on demand. Repeated failures within 15 seconds pause automatic retries. Unsaved work and download progress may be lost.
+
+## Performance and T440p notes
+
+The 100 and 250 MiB figures are performance targets. No Windows RAM, speed or comparative benchmark is included. The current application uses a persistent profile under LocalAppData, and clears selected browsing data on normal exit. Downloads default to the Windows Downloads folder; choose another folder in Settings if preferred.
+
+### Measuring the result
+
+1. Close all Search WV windows, start the Release executable and leave it on the new tab page. Give it ten seconds. In the project directory run `.\SearchWV.ps1 -Measure -Samples 10`. With a fresh launch, expect zero WebView2 children even after opening more empty tabs. Do not open websites or refresh site data during this test.
+2. Repeat with Minecraft 1.8.9 in the same world, at the same settings. Type into the centered search box, switch tabs and resize the browser to check responsiveness. The meter measures memory, not input latency.
+3. Repeat with LibreWolf using the same pages, window state, extensions and settling time, ideally running each browser separately. The meter includes all Search WV instances in your Windows session and their descendant WebView2 processes. It counts all librewolf.exe instances in that session. Run both browsers with normal user permissions.
+4. Compare `PrivateRAM_MiB` across runs. This is private resident memory. `Commit_MiB` is a separate allocation metric. Neither counts shared GPU memory. The sample peak is not the maximum between samples. Process creation and exit during sampling can affect results.
+5. Test a real website separately. The first navigation pays the runtime startup cost. Home displays the native page, preserving the existing browser controller for history. Returning Home or switching to a blank tab after browsing can therefore use more memory than a fresh launch. Web pages, audio, downloads and the runtime can exceed 250 MiB. Hidden pages request reduced memory use and suspension, which the runtime may decline.
+6. In Passwords and accounts, click Refresh to load site cookies on demand. This can start WebView2. Vault entries alone do not require it. Check your usual sign-in, downloads and restore-from-minimized behavior before switching daily use.
+
+### Performance controls
+
+Open Settings > Performance. Click each row to cycle its value. Close all windows and reopen to apply. Every mode uses the same WebView2 environment and profile. Existing Windows credentials and profile paths are unchanged.
+
+- Startup defaults to On demand. Warm engine creates the environment during startup. One spare also prepares a single hidden controller for the first request. The spare is consumed once. It is dropped when real browsing wins the race. Both warm modes can raise startup memory.
+- Keep running leaves hidden pages running subject to WebView2 throttling. Suspend asks WebView2 to sleep idle pages. Recycle also closes eligible older controllers and reloads their URLs on selection. Suspend is the default.
+- Recycle keeps zero, one or three recent background web tabs in addition to the selected tab. This is a retention preference, not a hard cap. Hidden audio, tabs associated with downloads or popup windows, and tabs that fail the page or suspension checks can remain loaded. Active tabs hidden by Settings or minimization are never discarded.
+- Recycle retains title, URL and integer scroll position in RAM. Scroll restoration runs once on a successful matching URL and can miss dynamically loaded content. Form and media checks are best effort. Reopening navigates by URL, so Back history, POST state, unsaved edits, calls and web app state may be lost. Use Suspend for work, purchases and logins.
+- Low requests reduced memory for hidden tabs. Normal leaves memory policy to WebView2. Memory targets are advisory.
+- To test Chromium switches, close every instance and run `& '.\build\Release\Search WV.exe' --experiments`. The bottom three rows are visible only in that mode. Choose a renderer hint (automatic, 2 or 4), disable Translate or disable OptimizationHints. Exit and launch with --experiments again to test. A normal launch always ignores those three preferences. These switches are experimental and can be ignored, changed or removed by the runtime. Use normal mode for daily browsing.
+- The Minecraft switch in Settings > Performance applies the low-memory profile: startup on demand, background tabs suspend, no recent tabs kept, low memory target, two requested renderers, and Translate/OptimizationHints disabled. Restart Search WV to apply it. This is the recommended mode when browsing alongside Minecraft or Roblox.
+- WebView2 is the only engine. No engine selector or additional engine binaries are included. No bitmap thumbnails or disk snapshots are created.
+
+## Architecture and implementation notes
+
+### Process layout
+
+```text
+Search WV.exe
+  Win32 C shell, tabs, settings and preferences
+  WebView2 adapter (thin C++/COM boundary, vault UI, downloads)
+  Goose search-routing module, compiled to C and linked into the app
+  WebView2 Runtime (installed Evergreen by default; fixed runtime in a portable export)
+  aria2c.exe (single download service started on demand)
+```
+
+The adapter is a narrow C++ layer because Microsoft's supported Win32 WebView2 interfaces are C++ COM interfaces. UI, settings, session lifecycle, and search policy remain in C/Goose. Keeping Chromium out of the normal build is the main size/memory optimization; WebView2 shares the system runtime. The runtime still consumes memory while a page is open, and modern sites can be resource-heavy.
+
+A normal build passes a null browser-runtime folder to `CreateCoreWebView2EnvironmentWithOptions`, selecting the installed Evergreen Runtime. The `-Export` portable package copies a fixed runtime beside the app and the adapter uses it when present. A later installer should check for Evergreen and invoke Microsoft's bootstrapper if it is missing. The adapter keeps WebView2 limited to the content viewport; navigation controls and tabs remain native.
+
+WebView2 does not provide general Chrome-extension support. The built-in ad and tracker blocker uses first-party request interception against a fixed host list, is opt-in, and skips document navigation.
+
+### WebView2 choices
+
+- **Runtime:** Evergreen is the default. The app passes a null browser-runtime folder to WebView2, selecting the installed Evergreen Runtime; Microsoft recommends Evergreen for most apps because it updates automatically and is shared. A portable export made with `.\SearchWV.ps1 -Export` can include a fixed WebView2 runtime for PCs without Evergreen. A future installer should use the Evergreen bootstrapper or detect the missing runtime and offer its installation.
 - **UI:** Browser controls belong to the native host. WebView2 renders the webpage viewport only.
 - **Extensions:** Standard Chrome extensions are not a WebView2 feature. Search WV includes an opt-in, user-visible ad and tracker host filter implemented with WebView2 request interception. Do not advertise Chrome extension compatibility.
 - **Distribution:** The build script produces a development executable and an optional portable ZIP, not a signed installer. Before public distribution, sign the release to reduce SmartScreen warnings.
 
-## Engine
+### Engine
 
 WebView2/Blink is the only browser engine. There is no engine selector and no bundled Gecko, Servo or Ultralight backend.
 
-## Current state
+### Session data
 
-The app has a Win32 C shell and WebView2 adapter with native tabs (up to 128 per window, pinning, reordering, muting), bookmarks, history, new-tab shortcuts, private windows, downloads, a Windows Credential Manager password vault, an optional WebView2 password manager, site permissions, opt-in ad/tracker blocking, renderer/browser recovery, session-scoped downloads and persistent performance preferences. See `SearchWV-Guide.md` for controls and the manual verification checklist.
+- A cryptographically random session directory is created under the system temp folder for each launch.
+- The session folder holds the private-window profile. Stale Search WV session folders are swept at startup.
+- Normal windows share a persistent WebView2 profile under LocalAppData. On closing the last normal window, browsing history, download history and disk cache are cleared; cookies and site storage persist.
+- Downloads go to the Windows Downloads folder by default, or to a custom persistent folder. HTTP downloads are queued in one on-demand aria2c JSON-RPC service with cookies exported from the active profile; the Downloads panel pauses, resumes and stops transfers without spawning a process per download.
+- Preferences live in the current user's registry. Credentials live only in Windows Credential Manager under the Search WV vault. Password values are never written to preferences or logs.
+- Private windows use their own temporary WebView2 profile in the session folder with InPrivate enabled, and skip both password managers and bookmarks.
 
-## Build target
+### Optimization budget
 
-Windows 10/11 x64, Visual Studio 2022 C/C++ build tools, Windows SDK, WebView2 SDK and Evergreen WebView2 Runtime. The Goose compiler is optional: if it is missing or the Goose build fails, `build.ps1` uses the bundled C search-provider implementation.
+1. One main browser process plus WebView2's required runtime processes; do not promise a one-process browser.
+2. No bundled Chromium/CEF payload, no telemetry, no background updater.
+3. Create the WebView lazily, suspend inactive tabs, and avoid polling timers.
+4. Keep browser chrome native and small; avoid a second HTML UI runtime.
+5. Make cache and download lifecycle explicit and bounded.
+6. The Minecraft switch in Performance applies the low-memory tuning profile for use alongside games.
 
-From a Visual Studio developer PowerShell, after installing CMake and the WebView2 SDK package, build with:
+### Build components
+
+- `src/app.c`: Win32 shell, tabs, settings and search-provider selection.
+- `src/goose/search.goose`: Goose search URL construction; `src/search_fallback.h` is the bundled C fallback.
+- `src/webview2_adapter.cpp`: WebView2 C++ COM adapter exposing a C ABI to `app.c`.
+- `src/accounts.cpp`, `src/swv_vault_ui.cpp`: Credential Manager vault UI.
+- `src/swv_downloads.cpp`: downloads panel, single aria2c RPC service (pause/resume/stop) and WebView2 fallback entries.
+- `src/svg_icons.cpp`, `src/assets/`: icons and app artwork.
+
+## Build and portable export
+
+Build target: Windows 10/11 x64, Visual Studio 2022 C/C++ build tools and Desktop development with C++, Windows SDK, CMake 3.24+, WebView2 SDK and Evergreen WebView2 Runtime. The Goose compiler is optional: if it is missing or the Goose build fails, `SearchWV.ps1` uses the bundled C search-provider implementation.
+
+Close Search WV first. Run `.\SearchWV.ps1` from any directory:
 
 ```powershell
-.\build.ps1 -WebView2SdkDir 'C:\path\to\microsoft.web.webview2\<version>' `
+.\SearchWV.ps1
+.\SearchWV.ps1 -WebView2SdkDir 'C:\path\to\microsoft.web.webview2\<version>' `
   -GooseCompiler 'C:\path\to\goose.exe'
 ```
 
-The same script fetches and SHA-256 verifies the official aria2 1.37.0 Windows x64 release when no `aria2c.exe` is supplied. Export a portable package with `./build.ps1 -Export`; use `-ExportPath` to choose the ZIP location. Export includes the app, aria2c, its license notices and source archive, and a fixed WebView2 runtime copied from this PC. The resulting archive is large because the browser runtime is included. `-WebView2RuntimeDir` can select another fixed runtime folder.
+What the master script does:
+
+- Default: builds `build\Release\Search WV.exe` and copies `aria2c.exe` beside it, then launches unless `-NoLaunch` is passed. It reuses a previous build's Goose and WebView2 SDK paths when found, and downloads the WebView2 SDK and aria2c when they are not already available.
+- It fetches and SHA-256 verifies the official aria2 1.37.0 Windows x64 release when no `-Aria2Path` is supplied.
+- `-SkipRegistration` skips browser registration. By default it registers HTTP and HTTPS support for the current Windows user and preserves the default browser choice. Use the browser menu to open Windows Default apps.
+- `-Export` builds and creates `Search WV-portable.zip` (or `-ExportPath`), with a fixed WebView2 runtime (or `-WebView2RuntimeDir`), aria2c, its license notices and its source archive. Export skips registration and launch. The archive is large because the browser runtime is included.
+- `-Measure -Samples N [-Details]` runs only the memory meter described under Measuring the result. `-Samples` accepts 1 to 120 and defaults to 5.
+
+Requirements: Visual Studio 2022 C++ tools, Windows SDK and CMake 3.24+. The build uses `-G 'Visual Studio 17 2022' -A x64` with `build\swv-native` for CMake intermediates and `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`.
+
+## Windows verification checklist
+
+1. Start two normal windows. Open an HTTPS page in each, drag tabs, mute a playing tab, stop a load and use F11 twice.
+2. Bookmark a disposable test page. Close it, reopen with Ctrl+Shift+T, then check Ctrl+H. Restart and verify only the bookmark persists in these menus.
+3. Start a private window. Confirm your normal website session is absent and the saved vault is unavailable. Close it and check temporary folder cleanup.
+4. Change one permission on a test site and restore Ask again. Check a known working Windows Hello sign-in separately from password autofill.
+5. Use a test account to verify the chosen password manager. Verify automatic saving and updating only after opting in and restarting.
+6. Finish a test download, close a popup, then switch tabs. Check background suspension in Performance after the idle delay. Also verify Pause, Resume and Stop in the Downloads panel and that Stop removes the partial file and `.aria2` control file.
+7. In a disposable session, test renderer recovery and browser recovery with unsaved work closed. Check that repeated failures stop retrying.
+8. Run `.\SearchWV.ps1 -Measure -Samples 10 -Details` on the same pages for a before and after comparison.
 
 ## Privacy behavior
 
 Normal windows share a persistent WebView2 profile under LocalAppData. Browsing history, download history and disk cache are scheduled for clearing when the last normal browsing window closes; cookies and site storage persist unless cleared. An abnormal exit can leave data behind. Private windows use a separate temporary WebView2 profile in the session folder with InPrivate mode, and skip both password managers and bookmarks.
 
-Downloads default to a temporary session Downloads folder; files saved to a custom folder remain there. Stale session folders owned by Search WV are swept at startup.
+Downloads default to the Windows Downloads folder; files saved to a custom folder remain there. Stale session folders owned by Search WV are swept at startup.
 
 The search provider and other preferences persist in the current user's registry. Saved passwords are stored only in Windows Credential Manager under the Search WV vault, never in a plaintext file.
 

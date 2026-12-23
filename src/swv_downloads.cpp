@@ -776,10 +776,8 @@ static bool ensure_daemon() {
             L" --stop-with-process="+self+
             L" --no-conf=true --console-log-level=warn"+
             L" --summary-interval=0 --download-result=hide"+
-            L" --continue=true --max-connection-per-server=16"+
-            L" --split=16 --min-split-size=1M"+
-            L" --max-tries=0 --retry-wait=3"+
-            L" --dir="+quote_arg(dir);
+            L" -c -x 16 -s 16 -k 1M --max-tries=0 --retry-wait=3"+
+            L" -d "+quote_arg(dir);
 
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
@@ -1292,6 +1290,51 @@ bool aria2_add(
 
     notify_panel();
     return true;
+}
+
+void track_web(ICoreWebView2DownloadOperation* raw) {
+    if (!raw) return;
+
+    Operation op = raw;
+    EventRegistrationToken changed{};
+
+    op->add_StateChanged(
+        Callback<ICoreWebView2StateChangedEventHandler>(
+            [](ICoreWebView2DownloadOperation*,IUnknown*)->HRESULT {
+                if(popup)InvalidateRect(popup,nullptr,FALSE);
+                return S_OK;
+            }).Get(),&changed);
+
+    auto entry = std::make_shared<Entry>();
+    entry->op = op;
+
+    {
+        std::lock_guard<std::mutex> lock(sync);
+        downloads.insert(downloads.begin(),entry);
+
+        // Bound terminal entries, keeping active and resumable items.
+        for(size_t i=downloads.size(); downloads.size()>100 && i>1;) {
+            auto item=downloads[--i];
+            if(!item)continue;
+            if(item->aria2){
+                if(item->ariaStatus==4 || item->ariaStatus==5 ||
+                   item->ariaStatus==6)
+                    downloads.erase(downloads.begin()+i);
+                continue;
+            }
+            if(!item->op)continue;
+            COREWEBVIEW2_DOWNLOAD_STATE state{};
+            BOOL resumable=FALSE;
+            if(FAILED(item->op->get_State(&state)))continue;
+            if(state==COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED ||
+               (state==COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
+                SUCCEEDED(item->op->get_CanResume(&resumable)) && !resumable))
+                downloads.erase(downloads.begin()+i);
+        }
+    }
+
+    if (popup)
+        InvalidateRect(popup,nullptr,FALSE);
 }
 
 extern "C" void swvd_shutdown(void) {
@@ -2223,86 +2266,7 @@ extern "C" void swvd_show(HWND owner) {
 }
 
 void swvd_attach(ICoreWebView2* web) {
-    using namespace swvd;
-
-    if (!web) return;
-
-    ComPtr<ICoreWebView2_4> extended;
-
-    if (FAILED(web->QueryInterface(
-        IID_PPV_ARGS(extended.GetAddressOf())
-    ))) return;
-
-    EventRegistrationToken token{};
-
-    extended->add_DownloadStarting(
-        Callback<
-            ICoreWebView2DownloadStartingEventHandler
-        >(
-            [](
-                ICoreWebView2*,
-                ICoreWebView2DownloadStartingEventArgs* args
-            ) -> HRESULT {
-
-                BOOL canceled=FALSE;
-                if(SUCCEEDED(args->get_Cancel(&canceled))&&canceled)
-                    return S_OK;
-
-                Operation op;
-
-                if (FAILED(
-                    args->get_DownloadOperation(
-                        op.GetAddressOf()
-                    )
-                ) || !op) return S_OK;
-
-                EventRegistrationToken changed{};
-                op->add_StateChanged(
-                    Callback<ICoreWebView2StateChangedEventHandler>(
-                        [](ICoreWebView2DownloadOperation*,IUnknown*)->HRESULT {
-                            if(popup)InvalidateRect(popup,nullptr,FALSE);
-                            return S_OK;
-                        }).Get(),&changed);
-                auto entry = std::make_shared<Entry>();
-                entry->op = op;
-
-                {
-                    std::lock_guard<std::mutex> lock(sync);
-                    downloads.insert(
-                        downloads.begin(),entry
-                    );
-
-                    // Bound terminal entries, keeping active and resumable items.
-                    for(size_t i=downloads.size(); downloads.size()>100 && i>1;) {
-                        auto item=downloads[--i];
-                        if(!item)continue;
-                        if(item->aria2){
-                            if(item->ariaStatus==4 || item->ariaStatus==5 ||
-                               item->ariaStatus==6)
-                                downloads.erase(downloads.begin()+i);
-                            continue;
-                        }
-                        if(!item->op)continue;
-                        COREWEBVIEW2_DOWNLOAD_STATE state{};
-                        BOOL resumable=FALSE;
-                        if(FAILED(item->op->get_State(&state)))continue;
-                        if(state==COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED ||
-                           (state==COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
-                            SUCCEEDED(item->op->get_CanResume(&resumable)) && !resumable))
-                            downloads.erase(downloads.begin()+i);
-                    }
-                }
-
-                args->put_Handled(TRUE);
-
-                if (popup)
-                    InvalidateRect(
-                        popup,nullptr,FALSE
-                    );
-
-                return S_OK;
-            }
-        ).Get(),
-        &token
-    );
+    // Downloads are tracked by the adapter's DownloadStarting handler, which
+    // chooses between the aria2 service and a tracked WebView2 download.
+    (void)web;
 }

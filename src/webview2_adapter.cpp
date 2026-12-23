@@ -182,8 +182,6 @@ static std::wstring make_session() {
         return {};
     }
 
-    CreateDirectoryW((path+L"\\Downloads").c_str(),nullptr);
-
     return path;
 }
 
@@ -208,11 +206,26 @@ static std::wstring make_profile() {
     return path;
 }
 
+static std::wstring default_downloads() {
+    PWSTR path=nullptr;
+    if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads,0,nullptr,&path))&&path) {
+        std::wstring result=path;
+        CoTaskMemFree(path);
+        SHCreateDirectoryExW(nullptr,result.c_str(),nullptr);
+        return result;
+    }
+    if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile,0,nullptr,&path))&&path) {
+        std::wstring result=std::wstring(path)+L"\\Downloads";
+        CoTaskMemFree(path);
+        SHCreateDirectoryExW(nullptr,result.c_str(),nullptr);
+        return result;
+    }
+    return {};
+}
+
 static std::wstring downloads() {
     if(!downloadFolder.empty())return downloadFolder;
-    if(session.empty())return {};
-
-    return session+L"\\Downloads";
+    return default_downloads();
 }
 
 static std::wstring app_file(const wchar_t *name) {
@@ -233,136 +246,45 @@ static std::wstring aria2_executable() {
     return {};
 }
 
-static std::wstring quote_arg(const std::wstring& value) {
-    std::wstring result=L"\"";
-    unsigned slashes=0;
-    for(wchar_t c:value) {
-        if(c==L'\\') { ++slashes; continue; }
-        if(c==L'\"') {
-            result.append(slashes*2+1,L'\\');
-            result.push_back(c);
-            slashes=0;
-            continue;
-        }
-        result.append(slashes,L'\\');
-        slashes=0;
-        result.push_back(c);
-    }
-    result.append(slashes*2,L'\\');
-    result.push_back(L'\"');
-    return result;
-}
-
-struct AriaConfigCleanup {
-    HANDLE process=nullptr;
-    std::wstring path;
-};
-
-static DWORD WINAPI cleanup_aria_config(LPVOID value) {
-    auto* cleanup=static_cast<AriaConfigCleanup*>(value);
-    WaitForSingleObject(cleanup->process,INFINITE);
-    CloseHandle(cleanup->process);
-    DeleteFileW(cleanup->path.c_str());
-    delete cleanup;
-    return 0;
-}
-
-static bool start_aria2(const std::wstring& executable,
-                        const std::wstring& uri,
-                        const std::wstring& target,
-                        const std::wstring& cookies) {
-    size_t slash=target.find_last_of(L"\\/");
-    if(slash==std::wstring::npos||slash+1>=target.size())return false;
-    std::wstring dir=target.substr(0,slash);
-    std::wstring name=target.substr(slash+1);
-    std::wstring command=quote_arg(executable)+
-        L" --no-conf=true --console-log-level=warn --summary-interval=0"
-        L" --download-result=hide --continue=true"
-        L" --max-connection-per-server=16 --split=16"
-        L" --dir="+quote_arg(dir)+L" --out="+quote_arg(name);
-    std::wstring configPath;
-    if(!cookies.empty()&&cookies.find_first_of(L"\r\n")==std::wstring::npos) {
-        wchar_t temp[MAX_PATH]{};
-        GUID id{};
-        if(GetTempPathW(MAX_PATH,temp)&&SUCCEEDED(CoCreateGuid(&id))) {
-            wchar_t guid[40]{};
-            if(StringFromGUID2(id,guid,40)) {
-                configPath=std::wstring(temp)+L"SearchWV-aria2-"+guid+L".conf";
-                std::wstring config=L"header=Cookie: "+cookies+L"\r\n";
-                int byteCount=WideCharToMultiByte(CP_UTF8,0,config.data(),
-                    int(config.size()),nullptr,0,nullptr,nullptr);
-                std::vector<char> utf8(byteCount>0?byteCount:0);
-                if(byteCount>0&&WideCharToMultiByte(CP_UTF8,0,config.data(),
-                    int(config.size()),utf8.data(),byteCount,nullptr,nullptr)==byteCount) {
-                    HANDLE file=CreateFileW(configPath.c_str(),GENERIC_WRITE,0,nullptr,
-                        CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr);
-                    if(file!=INVALID_HANDLE_VALUE) {
-                        DWORD written=0;
-                        BOOL saved=WriteFile(file,utf8.data(),DWORD(utf8.size()),&written,nullptr);
-                        CloseHandle(file);
-                        if(!saved||written!=utf8.size()) {
-                            DeleteFileW(configPath.c_str());
-                            configPath.clear();
-                        }
-                    } else configPath.clear();
-                } else configPath.clear();
-            }
-        }
-    }
-    if(!configPath.empty())
-        command+=L" --conf-path="+quote_arg(configPath);
-    command+=L" "+quote_arg(uri);
-
-    STARTUPINFOW startup{};
-    startup.cb=sizeof(startup);
-    startup.dwFlags=STARTF_USESHOWWINDOW;
-    startup.wShowWindow=SW_HIDE;
-    PROCESS_INFORMATION process{};
-    if(!CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,
-                       FALSE,CREATE_NO_WINDOW,nullptr,dir.c_str(),
-                       &startup,&process)) {
-        if(!configPath.empty())DeleteFileW(configPath.c_str());
-        return false;
-    }
-    CloseHandle(process.hThread);
-    if(!configPath.empty()) {
-        auto* cleanup=new(std::nothrow) AriaConfigCleanup{process.hProcess,configPath};
-        if(cleanup) {
-            HANDLE thread=CreateThread(nullptr,0,cleanup_aria_config,cleanup,0,nullptr);
-            if(thread)CloseHandle(thread);
-            else {delete cleanup;CloseHandle(process.hProcess);}
-        } else CloseHandle(process.hProcess);
-    } else CloseHandle(process.hProcess);
-    return true;
+static bool supported_aria_uri(const std::wstring& uri) {
+    return uri.size()>7 &&
+        (_wcsnicmp(uri.c_str(),L"http://",7)==0 ||
+         _wcsnicmp(uri.c_str(),L"https://",8)==0 ||
+         _wcsnicmp(uri.c_str(),L"ftp://",6)==0);
 }
 
 static bool start_aria2_for_download(
     const std::shared_ptr<Tab>& source,
     ICoreWebView2DownloadStartingEventArgs* args,
     const std::wstring& target) {
-    const std::wstring executable=aria2_executable();
-    if(executable.empty()||!source||!source->web)return false;
+    if(aria2_executable().empty()||!source||!source->web)return false;
     ComPtr<ICoreWebView2DownloadOperation> operation;
     if(FAILED(args->get_DownloadOperation(&operation))||!operation)return false;
     LPWSTR uriRaw=nullptr;
     if(FAILED(operation->get_Uri(&uriRaw))||!uriRaw)return false;
     std::wstring uri=uriRaw;
     CoTaskMemFree(uriRaw);
-
-    ComPtr<ICoreWebView2_2> web2;
-    ComPtr<ICoreWebView2CookieManager> cookies;
-    if(FAILED(source->web.As(&web2))||FAILED(web2->get_CookieManager(&cookies))||!cookies)
-        return start_aria2(executable,uri,target,L"");
+    if(!supported_aria_uri(uri))return false;
 
     // Cancel WebView2's transfer now; the deferral lets aria2 receive the
-    // current profile cookies before it starts the replacement transfer.
+    // current profile cookies before it queues the replacement transfer.
     ComPtr<ICoreWebView2Deferral> deferral;
     if(FAILED(args->GetDeferral(&deferral))||!deferral)return false;
     ComPtr<ICoreWebView2DownloadStartingEventArgs> keepArgs=args;
     args->put_Cancel(TRUE);
     args->put_Handled(TRUE);
+
+    ComPtr<ICoreWebView2_2> web2;
+    ComPtr<ICoreWebView2CookieManager> cookies;
+    if(FAILED(source->web.As(&web2))||
+       FAILED(web2->get_CookieManager(&cookies))||!cookies) {
+        swvd::aria2_add(uri,target,L"");
+        deferral->Complete();
+        return true;
+    }
+
     auto cookieCallback=Callback<ICoreWebView2GetCookiesCompletedHandler>(
-            [deferral,keepArgs,executable,uri,target](HRESULT hr,
+            [deferral,keepArgs,uri,target](HRESULT hr,
                 ICoreWebView2CookieList* list)->HRESULT {
                 std::wstring header;
                 UINT count=0;
@@ -380,12 +302,12 @@ static bool start_aria2_for_download(
                         CoTaskMemFree(value);
                     }
                 }
-                start_aria2(executable,uri,target,header);
+                swvd::aria2_add(uri,target,header);
                 deferral->Complete();
                 return S_OK;
             });
     if(FAILED(cookies->GetCookies(uri.c_str(),cookieCallback.Get()))) {
-        start_aria2(executable,uri,target,L"");
+        swvd::aria2_add(uri,target,L"");
         deferral->Complete();
     }
     return true;
@@ -432,7 +354,7 @@ static void apply_profile(const std::shared_ptr<Tab> &tab) {
 
     std::wstring path=downloads();
 
-    if(!path.empty()&&!downloadFolder.empty())
+    if(!path.empty())
         profile->put_DefaultDownloadFolderPath(path.c_str());
 
     // Use only the selected password manager.
@@ -658,8 +580,10 @@ static void register_downloads(const std::shared_ptr<Tab> &tab) {
                 }
 
                 ComPtr<ICoreWebView2DownloadOperation> op;
-                if(source&&SUCCEEDED(args->get_DownloadOperation(&op))&&op)
+                if(source&&SUCCEEDED(args->get_DownloadOperation(&op))&&op) {
                     source->transfers.push_back(op);
+                    swvd::track_web(op.Get());
+                }
                 args->put_Handled(TRUE);
 
                 return S_OK;
@@ -1178,7 +1102,7 @@ extern "C" void view_preferences(int value,const wchar_t *folder) {
 extern "C" void view_downloads(void) {
     std::wstring dir=downloads();
 
-    if(dir.empty()){MessageBoxW(parent,L"The temporary folder is created when browsing starts.",L"Search WV",MB_ICONINFORMATION);return;}
+    if(dir.empty()){MessageBoxW(parent,L"Could not locate the Downloads folder.",L"Search WV",MB_ICONINFORMATION);return;}
     if(!dir.empty()) {
         SHCreateDirectoryExW(nullptr,dir.c_str(),nullptr);
 
