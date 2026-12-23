@@ -132,6 +132,15 @@ extern "C" void view_keep_closed(int id){
     using namespace library_ui;
     record(closed,read(find_tab(id)),24);
 }
+extern "C" int view_closed_count(void){
+    return (int)library_ui::closed.size();
+}
+extern "C" const wchar_t* view_closed_url(int index){
+    if(index<0||index>=int(library_ui::closed.size()))return L"";
+    static std::wstring closedURL;
+    closedURL=library_ui::closed[index].url;
+    return closedURL.c_str();
+}
 extern "C" void view_menu(int a,POINT pt){
     using namespace library_ui;
     if(a==A_MENU){

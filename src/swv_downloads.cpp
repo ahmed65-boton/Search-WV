@@ -65,6 +65,11 @@ static std::vector<EntryPtr> downloads;
 
 static HWND popup = nullptr;
 static HWND browser = nullptr;
+static HWND searchBox = nullptr;
+static wchar_t searchQuery[256] = {};
+static int downloadFilter = 0; // 0=all, 1=active, 2=completed
+static RECT filterRect[3]{};
+static RECT clearCompletedRect{}, clearAllRect{};
 
 static HFONT heading = nullptr;
 static HFONT normal = nullptr;
@@ -214,6 +219,41 @@ static void text(
     );
 
     SelectObject(dc,old);
+}
+
+static std::wstring path_of(ICoreWebView2DownloadOperation* op);
+
+static bool text_matches(const std::wstring& text,const wchar_t* query) {
+    if(!query||!*query)return true;
+    std::wstring a=text,b=query;
+    for(auto& c:a)c=(wchar_t)towlower(c);
+    for(auto& c:b)c=(wchar_t)towlower(c);
+    return a.find(b)!=std::wstring::npos;
+}
+
+static bool download_matches(const EntryPtr& entry) {
+    if(!entry)return false;
+
+    bool running=false,done=false;
+    std::wstring text=entry->uri;
+
+    if(entry->aria2) {
+        text+=L" "+entry->path;
+        running=entry->ariaStatus<=3;
+        done=entry->ariaStatus==4;
+    }
+    else if(entry->op) {
+        text+=L" "+path_of(entry->op.Get());
+        COREWEBVIEW2_DOWNLOAD_STATE state{};
+        if(SUCCEEDED(entry->op->get_State(&state))) {
+            running=state==COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+            done=state==COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+        }
+    }
+
+    if(downloadFilter==1&&!running)return false;
+    if(downloadFilter==2&&!done)return false;
+    return text_matches(text,searchQuery);
 }
 
 static std::wstring bytes(INT64 value) {
@@ -1653,6 +1693,11 @@ static void paint(HWND w) {
 
     buttons.clear();
 
+    if(searchBox) {
+        MoveWindow(searchBox,S(13),S(58),width-S(26),S(34),TRUE);
+        ShowWindow(searchBox,SW_SHOW);
+    }
+
     icon(dc,5,S(19),S(19),S(22),p.accent);
 
     text(
@@ -1672,7 +1717,33 @@ static void paint(HWND w) {
         DT_CENTER|DT_VCENTER|DT_SINGLELINE);
 
     bool ticking=GetTickCount64()<noticeTime;
-    int count = int(downloads.size());
+
+    filterRect[0]={S(13),S(98),S(79),S(128)};
+    filterRect[1]={S(84),S(98),S(150),S(128)};
+    filterRect[2]={S(155),S(98),S(245),S(128)};
+    clearCompletedRect={width-S(244),S(98),width-S(127),S(128)};
+    clearAllRect={width-S(122),S(98),width-S(13),S(128)};
+
+    static const wchar_t* filterNames[3]={L"All",L"Active",L"Completed"};
+    for(int i=0;i<3;i++) {
+        box(dc,filterRect[i],downloadFilter==i?p.hover:p.card,
+            downloadFilter==i?p.accent:p.border,S(12));
+        text(dc,filterRect[i],filterNames[i],swvSmallFont,
+            downloadFilter==i?p.accent:p.muted,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    }
+    box(dc,clearCompletedRect,p.card,p.border,S(12));
+    text(dc,clearCompletedRect,L"Clear done",swvSmallFont,p.muted,
+        DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    box(dc,clearAllRect,p.card,p.border,S(12));
+    text(dc,clearAllRect,L"Clear all",swvSmallFont,p.danger,
+        DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+
+    std::vector<int> matched;
+    for(int i=0;i<int(downloads.size());i++) {
+        if(download_matches(downloads[i]))matched.push_back(i);
+    }
+
+    int count=int(matched.size());
 
     offset = std::clamp(
         offset,0,std::max(0,count-3)
@@ -1709,14 +1780,14 @@ static void paint(HWND w) {
         );
     }
 
-    int y = S(58);
+    int y = S(136);
 
     for (
         int i=offset;
         i<count && i<offset+3;
         ++i
     ) {
-        EntryPtr entry = downloads[i];
+        EntryPtr entry = downloads[matched[i]];
 
         if (!entry) continue;
 
@@ -2215,11 +2286,40 @@ static LRESULT CALLBACK proc(
         normal = font(14,500);
         swvSmallFont = font(12,400);
 
+        searchBox=CreateWindowExW(0,L"EDIT",L"",
+            WS_CHILD|ES_AUTOHSCROLL,
+            S(13),S(58),S(394),S(34),w,NULL,GetModuleHandleW(nullptr),nullptr);
+        if(searchBox) {
+            SendMessageW(searchBox,WM_SETFONT,(WPARAM)normal,TRUE);
+            SendMessageW(searchBox,EM_SETLIMITTEXT,255,0);
+            SendMessageW(searchBox,EM_SETCUEBANNER,TRUE,(LPARAM)L"Search downloads");
+        }
 
         return 0;
 
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_CTLCOLOREDIT:
+        if((HWND)lp==searchBox) {
+            auto p=colors();
+            SetTextColor((HDC)wp,p.text);
+            SetBkColor((HDC)wp,p.card);
+            static HBRUSH searchBrush=nullptr;
+            if(searchBrush)DeleteObject(searchBrush);
+            searchBrush=CreateSolidBrush(p.card);
+            return (LRESULT)searchBrush;
+        }
+        break;
+
+    case WM_COMMAND:
+        if((HWND)lp==searchBox && HIWORD(wp)==EN_CHANGE) {
+            GetWindowTextW(searchBox,searchQuery,256);
+            offset=0;
+            InvalidateRect(w,nullptr,FALSE);
+            return 0;
+        }
+        break;
 
     case WM_PAINT:
         paint(w);
@@ -2307,6 +2407,45 @@ static LRESULT CALLBACK proc(
             GET_X_LPARAM(lp),
             GET_Y_LPARAM(lp)
         };
+
+        for(int i=0;i<3;i++) {
+            if(PtInRect(&filterRect[i],pt)) {
+                downloadFilter=i;
+                offset=0;
+                InvalidateRect(w,nullptr,FALSE);
+                return 0;
+            }
+        }
+
+        if(PtInRect(&clearAllRect,pt)) {
+            {
+                std::lock_guard<std::mutex> lock(sync);
+                downloads.clear();
+            }
+            save_history();
+            offset=0;
+            noticeTime=GetTickCount64()+4000;
+            InvalidateRect(w,nullptr,FALSE);
+            return 0;
+        }
+
+        if(PtInRect(&clearCompletedRect,pt)) {
+            {
+                std::lock_guard<std::mutex> lock(sync);
+                downloads.erase(std::remove_if(downloads.begin(),downloads.end(),[](const EntryPtr& entry){
+                    if(!entry)return true;
+                    if(entry->aria2)return entry->ariaStatus==4;
+                    if(!entry->op)return true;
+                    COREWEBVIEW2_DOWNLOAD_STATE state{};
+                    return SUCCEEDED(entry->op->get_State(&state))&&state==COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                }),downloads.end());
+            }
+            save_history();
+            offset=0;
+            noticeTime=GetTickCount64()+4000;
+            InvalidateRect(w,nullptr,FALSE);
+            return 0;
+        }
 
         auto selected = pressed;
         int action = pressedAction;
@@ -2409,6 +2548,9 @@ static LRESULT CALLBACK proc(
         heading = normal = swvSmallFont = nullptr;
 
         popup = nullptr;
+        searchBox = nullptr;
+        searchQuery[0]=0;
+        downloadFilter=0;
         hovered = -1;
         return 0;
     }

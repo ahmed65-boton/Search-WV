@@ -45,6 +45,8 @@ void view_tuning(const DWORD *options,BOOL experimental);
 void browser_tab_list(POINT pt);
 const wchar_t* view_quick(int i,BOOL title);
 void view_refresh_quick(void);
+int view_closed_count(void);
+const wchar_t* view_closed_url(int index);
 
 #define SWV_ADAPTIVE_TIMER 0x53574131
 

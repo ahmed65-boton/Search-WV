@@ -23,13 +23,13 @@ Search WV has a Win32 C shell and WebView2 adapter with fully custom native Sear
 | New window or private window | Ctrl+N or Ctrl+Shift+N |
 | Bookmark current page or remove it | Ctrl+D |
 | Open and remove bookmarks | Ctrl+Shift+B |
-| Window history | Ctrl+H (dedicated persistent History page) |
+| Window history | Ctrl+H (dedicated persistent History page with search and clear-all) |
 | Reopen last closed page | Ctrl+Shift+T |
 | Find in page | Ctrl+F (type to search, Enter/Shift+Enter next/previous, Esc close) |
 | Reader mode | Ctrl+Shift+R (preference is remembered per site) |
-| Tab quick switcher | Ctrl+Shift+A (type to filter, Up/Down and Enter) |
+| Tab quick switcher | Ctrl+Shift+A (search open tabs, recently closed tabs, and history; Up/Down and Enter) |
 | Page zoom | Ctrl++ / Ctrl+- / Ctrl+0 to reset |
-| Downloads | Ctrl+J (dedicated Downloads panel) |
+| Downloads | Ctrl+J (searchable Downloads panel with All/Active/Completed filters and clearing controls) |
 | Enter or leave fullscreen | F11 or Esc |
 | Stop loading | Click the X in place of Reload or press Esc |
 | Move, mute or close a tab | Drag and drop, right-click, or middle-click |

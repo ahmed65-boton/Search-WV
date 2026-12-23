@@ -29,6 +29,8 @@ typedef struct {
 static HWND window, address;
 static HWND newSearch;
 static HWND findBox;
+static HWND historySearch;
+static wchar_t historyQuery[256];
 static BOOL findOpen;
 static BOOL findHasQuery;
 static int findMatches,findActive;
@@ -94,6 +96,7 @@ static void find_close(void);
 static void find_apply(BOOL restart,BOOL backwards);
 static void toggle_full(void);
 static void tab_switcher_show(void);
+static BOOL switch_contains(const wchar_t *text,const wchar_t *query);
 static int S(int n);
 static RECT R(int,int,int,int);
 static void quick_layout(void){
@@ -463,7 +466,9 @@ static void layout(void) {
     }
 
     if (settings) {
-        scrollMax=S(performancePage?618:658)-h;
+        scrollMax=historyPage
+            ? (historyCount*S(58)+S(210)-h)
+            : S(performancePage?618:658)-h;
         if(scrollMax<0)scrollMax=0;
         if(scrollSettings>scrollMax)scrollSettings=scrollMax;
         int width = w-S(48);
@@ -471,6 +476,13 @@ static void layout(void) {
 
         int x = (w-width)/2;
         panel = R(x, S(103), width, S(400));
+
+        if(historySearch) {
+            if(historyPage) {
+                MoveWindow(historySearch,panel.left+S(16),S(158),S(280),S(36),TRUE);
+                ShowWindow(historySearch,SW_SHOW);
+            } else ShowWindow(historySearch,SW_HIDE);
+        }
 
         int inner = width-S(32);
         int bw = (inner-S(16))/3;
@@ -592,12 +604,19 @@ static void option(HDC dc, int action, int icon,
             r.top+(r.bottom-r.top-S(15))/2, S(15), c.accent);
 }
 
+static BOOL history_matches(int i) {
+    if(!historyQuery[0])return TRUE;
+    return switch_contains(historyURLs[i],historyQuery);
+}
+
 static void paint_history(HDC dc) {
     int x=panel.left,w=panel.right-panel.left;
     text(dc,R(x,S(111),w-S(202),S(35)),L"History",headingFont,c.text,DT_LEFT);
     historyClearRect=R(x+w-S(142),S(111),S(142),S(36));
     rounded(dc,historyClearRect,hot==A_RESET?c.hover:c.card,c.border,10);
     text(dc,historyClearRect,L"Clear history",titleFont,c.muted,DT_CENTER);
+
+    rounded(dc,R(panel.left+S(16),S(158),S(280),S(36)),c.field,c.border,18);
 
     RECT viewport;GetClientRect(window,&viewport);
     int contentHeight=viewport.bottom-S(86);
@@ -611,13 +630,20 @@ static void paint_history(HDC dc) {
     }
 
     ZeroMemory(historyRowRect,sizeof(historyRowRect));
+    int matched=0;
     for(int i=0;i<historyCount;i++){
-        int y=S(158)+i*S(58)-scrollSettings;
+        if(!history_matches(i))continue;
+        int y=S(208)+matched*S(58)-scrollSettings;
         if(y+S(48)<S(86)||y>viewport.bottom)continue;
         RECT row=R(x,y,w,S(48));historyRowRect[i]=row;
         rounded(dc,row,c.card,c.border,12);
         text(dc,R(row.left+S(14),row.top+S(4),w-S(28),S(20)),L"Visited page",bodyFont,c.muted,DT_LEFT);
         text(dc,R(row.left+S(14),row.top+S(22),w-S(28),S(22)),historyURLs[i],titleFont,c.text,DT_LEFT);
+        matched++;
+    }
+    if(!matched){
+        rounded(dc,R(x,S(208),w,S(88)),c.card,c.border,14);
+        text(dc,R(x+S(16),S(226),w-S(32),S(40)),L"No matching history",bodyFont,c.muted,DT_CENTER);
     }
 }
 
@@ -1524,9 +1550,11 @@ static int tab_at(POINT pt){
 static HWND tabSwitcher;
 static wchar_t switchQuery[256];
 static int switchIds[MAX_TABS], switchCount;
+static int switchTypes[MAX_TABS]; // 0=open, 1=closed, 2=history
+static wchar_t switchURLs[MAX_TABS][8192];
 static int switchSelected, switchOffset;
 
-static bool switch_contains(const wchar_t *text,const wchar_t *query) {
+static BOOL switch_contains(const wchar_t *text,const wchar_t *query) {
     if(!*query)return TRUE;
     wchar_t lowerText[128],lowerQuery[256];
     wcsncpy_s(lowerText,128,text,127);lowerText[127]=0;
@@ -1537,11 +1565,45 @@ static bool switch_contains(const wchar_t *text,const wchar_t *query) {
 
 static void switch_filter(void) {
     switchCount=0;
+
+    // Open tabs.
     for(int i=0;i<tabCount && switchCount<MAX_TABS;i++) {
         wchar_t *title=tabs[i].title;
-        if(switch_contains(title,switchQuery))
-            switchIds[switchCount++]=tabs[i].id;
+        if(switch_contains(title,switchQuery) ||
+           switch_contains(tabs[i].title,switchQuery)) {
+            switchIds[switchCount]=tabs[i].id;
+            switchTypes[switchCount]=0;
+            switchURLs[switchCount][0]=0;
+            switchCount++;
+        }
     }
+
+    // Recently closed tabs.
+    if(switchCount<MAX_TABS) {
+        int closedCount=view_closed_count();
+        for(int i=0;i<closedCount && switchCount<MAX_TABS;i++) {
+            const wchar_t *url=view_closed_url(i);
+            if(switch_contains(url,switchQuery)) {
+                switchIds[switchCount]=-(i+1);
+                switchTypes[switchCount]=1;
+                wcsncpy_s(switchURLs[switchCount],8192,url,_TRUNCATE);
+                switchCount++;
+            }
+        }
+    }
+
+    // Persistent window history.
+    if(switchCount<MAX_TABS) {
+        for(int i=0;i<historyCount && switchCount<MAX_TABS;i++) {
+            if(switch_contains(historyURLs[i],switchQuery)) {
+                switchIds[switchCount]=-(100+i);
+                switchTypes[switchCount]=2;
+                wcsncpy_s(switchURLs[switchCount],8192,historyURLs[i],_TRUNCATE);
+                switchCount++;
+            }
+        }
+    }
+
     if(switchSelected>=switchCount)switchSelected= switchCount?switchCount-1:0;
 }
 
@@ -1566,11 +1628,12 @@ static void switch_paint(HWND w) {
         int row=i-switchOffset;RECT card=R(S(18),S(82)+row*S(52),width-S(36),S(46));
         BOOL selected=i==switchSelected;
         rounded(dc,card,selected?c.selected:c.card,selected?c.accent:c.border,14);
-        int tabIndex=index_for(switchIds[i]);
-        if(tabIndex>=0) {
-            RECT label=R(card.left+S(14),card.top,S(card.right-card.left-S(28)),S(46));
-            text(dc,label,tabs[tabIndex].title[0]?tabs[tabIndex].title:L"New tab",bodyFont,selected?c.accent:c.text,DT_LEFT);
-        }
+        int tabIndex=switchTypes[i]==0?index_for(switchIds[i]):-1;
+        RECT label=R(card.left+S(14),card.top,S(card.right-card.left-S(28)),S(46));
+        const wchar_t *value=L"";
+        if(tabIndex>=0)value=tabs[tabIndex].title[0]?tabs[tabIndex].title:L"New tab";
+        else value=switchURLs[i];
+        text(dc,label,value,bodyFont,selected?c.accent:c.text,DT_LEFT);
     }
     if(!switchCount) {
         RECT empty=R(S(18),S(82),width-S(36),S(70));
@@ -1591,7 +1654,13 @@ static LRESULT CALLBACK tab_switcher_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_PAINT:switch_paint(w);return 0;
     case WM_KEYDOWN:
         if(wp==VK_ESCAPE){DestroyWindow(w);return 0;}
-        if(wp==VK_RETURN){if(switchCount&&switchSelected>=0)tab_select(index_for(switchIds[switchSelected]));DestroyWindow(w);return 0;}
+        if(wp==VK_RETURN){
+            if(switchCount&&switchSelected>=0) {
+                if(switchTypes[switchSelected]==0)tab_select(index_for(switchIds[switchSelected]));
+                else if(switchURLs[switchSelected][0]){toggle_history(FALSE);open_page(switchURLs[switchSelected]);view_focus();}
+            }
+            DestroyWindow(w);return 0;
+        }
         if(wp==VK_DOWN||wp==VK_UP){
             if(switchCount){switchSelected=(switchSelected+(wp==VK_DOWN?1:-1)+switchCount)%switchCount;if(switchSelected<switchOffset)switchOffset=switchSelected;if(switchSelected>=switchOffset+5)switchOffset=switchSelected-4;InvalidateRect(w,NULL,FALSE);}return 0;
         }
@@ -1605,7 +1674,7 @@ static LRESULT CALLBACK tab_switcher_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     case WM_LBUTTONUP:{
         POINT p={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int visible=6;if(visible<1)visible=1;
-        for(int i=switchOffset;i<switchOffset+visible&&i<switchCount;i++){RECT card=R(S(18),S(82)+(i-switchOffset)*S(52),0,0);card.right=S(620)-S(36);card.bottom=card.top+S(46);if(PtInRect(&card,p)){tab_select(index_for(switchIds[i]));DestroyWindow(w);break;}}return 0;}
+        for(int i=switchOffset;i<switchOffset+visible&&i<switchCount;i++){RECT card=R(S(18),S(82)+(i-switchOffset)*S(52),0,0);card.right=S(620)-S(36);card.bottom=card.top+S(46);if(PtInRect(&card,p)){if(switchTypes[i]==0)tab_select(index_for(switchIds[i]));else if(switchURLs[i][0]){toggle_history(FALSE);open_page(switchURLs[i]);view_focus();}DestroyWindow(w);break;}}return 0;}
     case WM_DESTROY:tabSwitcher=NULL;return 0;
     }
     return DefWindowProcW(w,msg,wp,lp);
@@ -1745,6 +1814,15 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             SendMessageW(newSearch,WM_SETFONT,(WPARAM)bodyFont,TRUE);
             SendMessageW(newSearch,EM_SETLIMITTEXT,8191,0);
             SetWindowSubclass(newSearch,address_proc,2,0);
+        }
+
+        historySearch=CreateWindowExW(0,L"EDIT",L"",
+            WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,
+            0,0,0,0,hwnd,NULL,GetModuleHandleW(NULL),NULL);
+        if(historySearch){
+            SendMessageW(historySearch,WM_SETFONT,(WPARAM)bodyFont,TRUE);
+            SendMessageW(historySearch,EM_SETLIMITTEXT,255,0);
+            SendMessageW(historySearch,EM_SETCUEBANNER,TRUE,(LPARAM)L"Search history");
         }
 
         findBox=CreateWindowExW(0,L"EDIT",L"",
@@ -1971,6 +2049,12 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
 
     case WM_COMMAND:
+        if((HWND)lp==historySearch && HIWORD(wp)==EN_CHANGE) {
+            GetWindowTextW(historySearch,historyQuery,256);
+            scrollSettings=0;
+            InvalidateRect(hwnd,NULL,FALSE);
+            return 0;
+        }
         if((HWND)lp==findBox && HIWORD(wp)==EN_CHANGE) {
             find_apply(TRUE,FALSE);
             return 0;
