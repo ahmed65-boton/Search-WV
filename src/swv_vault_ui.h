@@ -2,6 +2,10 @@
 
 #include <windows.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int swvp_dialog(
     HWND owner,
     LPCWSTR message,
@@ -32,3 +36,7 @@ HWND WINAPI swvp_create(
     HINSTANCE instance,
     LPVOID parameter
 );
+
+#ifdef __cplusplus
+}
+#endif

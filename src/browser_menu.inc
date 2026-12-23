@@ -32,7 +32,7 @@ static Entry read(const std::shared_ptr<Tab>& t){
     }else if(!t->pending.empty()&&t->pending!=L"about:blank")e.url=t->pending;
     return e;
 }
-static void note(const wchar_t *msg){MessageBoxW(parent,msg,L"Search WV",MB_OK|MB_ICONINFORMATION);}
+static void note(const wchar_t *msg){swvp_dialog(parent,msg,L"Search WV",MB_OK|MB_ICONINFORMATION);}
 static std::vector<Entry> books(){
     std::vector<Entry> list;
     HKEY h;
@@ -68,7 +68,7 @@ static void toggle(Entry e,bool removeOnly=false){
         data[size/2-1]=0;
         if(std::wstring(data).rfind(e.url+L"\n",0)==0){
             found=true;
-            if(MessageBoxW(parent,(L"Remove this bookmark?\n"+e.url).c_str(),L"Search WV",MB_YESNO)==IDYES)
+            if(swvp_dialog(parent,(L"Remove this bookmark?\n"+e.url).c_str(),L"Search WV",MB_YESNO)==IDYES)
                 result=RegDeleteValueW(h,name);
             RegCloseKey(h);if(result!=ERROR_SUCCESS)note(L"Cannot remove bookmark.");return;
         }
@@ -84,7 +84,7 @@ static void toggle(Entry e,bool removeOnly=false){
     else if(!removeOnly)note(L"Bookmark saved.");
 }
 static int pick(HMENU menu,POINT pt){
-    int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,parent,nullptr);
+    int id=int(swv_menu_pick(menu,parent,pt));
     DestroyMenu(menu);return id;
 }
 static void window(bool priv){
@@ -119,7 +119,7 @@ static void permissions(POINT pt){
     int cmd=pick(menu,pt)-10;
     if(cmd<0||cmd>=12||!profile||current()!=t||!t->ready||swv_login::origin_of(read(t).url.c_str())!=origin)return;
     COREWEBVIEW2_PERMISSION_STATE modes[]={COREWEBVIEW2_PERMISSION_STATE_DEFAULT,COREWEBVIEW2_PERMISSION_STATE_ALLOW,COREWEBVIEW2_PERMISSION_STATE_DENY};
-    if(cmd%3==1&&MessageBoxW(parent,(L"Allow "+std::wstring(names[cmd/3])+L" for "+origin+L"?").c_str(),L"Search WV",MB_YESNO|MB_DEFBUTTON2)!=IDYES)return;
+    if(cmd%3==1&&swvp_dialog(parent,(L"Allow "+std::wstring(names[cmd/3])+L" for "+origin+L"?").c_str(),L"Search WV",MB_YESNO|MB_DEFBUTTON2)!=IDYES)return;
     HRESULT hr=profile->SetPermissionState(types[cmd/3],origin.c_str(),modes[cmd%3],
         Callback<ICoreWebView2SetPermissionStateCompletedHandler>([](HRESULT hr)->HRESULT{
             PostMessageW(parent,SWV_NOTICE,FAILED(hr)?3:5,0);return S_OK;
@@ -168,7 +168,7 @@ extern "C" void view_menu(int a,POINT pt){
         return;
     }
     if(a==800&&!swv_private()){
-        if(MessageBoxW(parent,nativePasswords?
+        if(swvp_dialog(parent,nativePasswords?
            L"Switch back to Search WV vault suggestions? WebView2 passwords stay in their own store. Restart all windows to apply.":
            L"Let WebView2 offer password saves, updates and autofill? This replaces custom suggestions and uses a separate store. No passwords will be moved. Restart all windows to apply.",
            L"Password manager",MB_YESNO|MB_DEFBUTTON2)==IDYES){

@@ -17,6 +17,8 @@ void swvd_shutdown(void);
 #endif
 #include "resource.h"
 #include "ui.h"
+#include "swv_menu.h"
+#include "swv_vault_ui.h"
 
 typedef struct {
     COLORREF bg, title, toolbar, field, card, border;
@@ -1029,7 +1031,7 @@ static int tab_add_model(void) {
 static void tab_remove(int index) {
     if(index<0||index>=tabCount)return;
 
-    if(tabs[index].pinned&&MessageBoxW(window,L"Close pinned tab?",L"Search WV",MB_YESNO|MB_DEFBUTTON2)!=IDYES)return;
+    if(tabs[index].pinned&&swvp_dialog(window,L"Close pinned tab?",L"Search WV",MB_YESNO|MB_DEFBUTTON2)!=IDYES)return;
     if(tabCount==1) {
         SendMessageW(window,WM_CLOSE,0,0);
         return;
@@ -1414,7 +1416,7 @@ void browser_tab_list(POINT pt){
         for(wchar_t *p=label;*p;p++)if(*p=='&'||*p<32)*p=' ';
         AppendMenuW(m,MF_STRING|(i==activeTab?MF_CHECKED:0),1+i,label);
     }
-    int k=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,window,NULL)-1;
+    int k=(int)swv_menu_pick(m,window,pt)-1;
     DestroyMenu(m);
     if(k>=0&&k<n)tab_select(index_for(ids[k]));
 }
@@ -1657,7 +1659,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         AppendMenuW(menu,MF_STRING,7,tabs[i].pinned?L"Unpin tab":L"Pin tab");
         AppendMenuW(menu,MF_STRING,6,L"Close tab");
         ClientToScreen(hwnd,&pt);
-        int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,NULL);
+        int cmd=(int)swv_menu_pick(menu,hwnd,pt);
         DestroyMenu(menu);i=index_for(id);
         if(i<0)return 0;
         if(cmd==1)action(A_NEW_TAB);
@@ -1708,7 +1710,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
 
     case SWV_ERROR:
-        MessageBoxW(hwnd,L"WebView2 failed to initialize. Check the Evergreen Runtime.",
+        swvp_dialog(hwnd,L"WebView2 failed to initialize. Check the Evergreen Runtime.",
             L"Search WV",MB_OK|MB_ICONERROR);
         return 0;
 
@@ -1745,8 +1747,8 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case SWV_RECOVER:view_recover((int)wp,(int)lp);return 0;
     case SWV_FINALIZE:view_finish_close();return 0;
     case SWV_NOTICE:
-        if(wp==5){MessageBoxW(hwnd,L"Permission updated. Reload the site to apply.",L"Search WV",MB_ICONINFORMATION);return 0;}
-        MessageBoxW(hwnd,wp==1?L"128 tabs open. Close a tab or use Ctrl+N.":
+        if(wp==5){swvp_dialog(hwnd,L"Permission updated. Reload the site to apply.",L"Search WV",MB_ICONINFORMATION);return 0;}
+        swvp_dialog(hwnd,wp==1?L"128 tabs open. Close a tab or use Ctrl+N.":
             wp==2?L"The saved password vault is unavailable in private windows.":
             wp==3?L"Could not update this permission.":
             wp==4?L"Automatic recovery paused after repeated failures. Reload or reopen the tab.":

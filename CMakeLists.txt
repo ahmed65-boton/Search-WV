@@ -87,6 +87,7 @@ endif()
 target_sources(SearchWV PRIVATE
     src/swv_downloads.cpp
     src/swv_vault_ui.cpp
+    src/swv_menu.cpp
 )
 
 target_link_libraries(SearchWV PRIVATE

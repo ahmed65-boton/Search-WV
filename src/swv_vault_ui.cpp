@@ -969,7 +969,7 @@ static LRESULT CALLBACK managerProc(
 
 }
 
-int swvp_dialog(
+extern "C" int swvp_dialog(
     HWND owner,
     LPCWSTR message,
     LPCWSTR title,
@@ -1040,7 +1040,7 @@ int swvp_dialog(
     return result==IDYES?IDYES:IDNO;
 }
 
-UINT WINAPI swvp_picker(
+extern "C" UINT WINAPI swvp_picker(
     HMENU menu,UINT,
     int x,int y,
     HWND owner,LPTPMPARAMS
@@ -1105,7 +1105,7 @@ UINT WINAPI swvp_picker(
     return swvp::run(p,x,y);
 }
 
-HWND WINAPI swvp_create(
+extern "C" HWND WINAPI swvp_create(
     DWORD exStyle,
     LPCWSTR className,
     LPCWSTR title,

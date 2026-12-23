@@ -11,7 +11,7 @@ extern "C" void view_maintenance(void){
         if(left&&++cleanAttempts<12&&SetTimer(parent,SWV_CLEAN_WAIT,350,nullptr))return;
     }
     session.clear();
-    if(left||clearFailed)MessageBoxW(parent,
+    if(left||clearFailed)swvp_dialog(parent,
         L"Could not finish clearing all temporary files or browsing data. Close other Search WV windows and check the session folder.",
         L"Search WV",MB_ICONWARNING);
     PostMessageW(parent,SWV_CLOSED,0,0);

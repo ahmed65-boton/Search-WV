@@ -20,6 +20,7 @@ extern "C" DWORD swv_mode_flags(void);
 #include <set>
 #include <new>
 #include "ui.h"
+#include "swv_menu.h"
 #include <vector>
 #include <cwctype>
 #include <algorithm>
@@ -1376,7 +1377,7 @@ extern "C" void view_preferences(int value,const wchar_t *folder) {
 extern "C" void view_downloads(void) {
     std::wstring dir=downloads();
 
-    if(dir.empty()){MessageBoxW(parent,L"Could not locate the Downloads folder.",L"Search WV",MB_ICONINFORMATION);return;}
+    if(dir.empty()){swvp_dialog(parent,L"Could not locate the Downloads folder.",L"Search WV",MB_ICONINFORMATION);return;}
     if(!dir.empty()) {
         SHCreateDirectoryExW(nullptr,dir.c_str(),nullptr);
 

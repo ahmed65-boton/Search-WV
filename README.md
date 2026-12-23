@@ -14,7 +14,7 @@ A lightweight Windows browser project named Search WV, inspired by the MIT-licen
 
 ## Current state
 
-Search WV has a Win32 C shell and WebView2 adapter with native tabs (up to 128 per window, pinning, reordering, muting), bookmarks, history, new-tab shortcuts, private windows, find in page, zoom controls, startup tab restore, downloads with pause/resume/stop, speed limits and persistent history, a Windows Credential Manager password vault, an optional WebView2 password manager, site permissions, opt-in ad/tracker blocking, renderer/browser recovery and performance preferences. The manual verification checklist is below.
+Search WV has a Win32 C shell and WebView2 adapter with fully custom native Search WV menus and popups (no Windows default popup-menu or message-box UI). with native tabs (up to 128 per window, pinning, reordering, muting), bookmarks, history, new-tab shortcuts, private windows, find in page, zoom controls, startup tab restore, downloads with pause/resume/stop, speed limits and persistent history, a Windows Credential Manager password vault, an optional WebView2 password manager, site permissions, opt-in ad/tracker blocking, renderer/browser recovery and performance preferences. The manual verification checklist is below.
 
 ## Controls
 
