@@ -96,6 +96,18 @@ if($Measure){
 
 $out=Join-Path $root 'build'
 if($Export){$NoLaunch=$true;$SkipRegistration=$true}
+
+# Search WV builds must be clean: purge all previous CMake, object, output,
+# portable-runtime, and third-party build data before resolving dependencies.
+if(Get-Process -Name 'Search WV','SearchWV' -ErrorAction SilentlyContinue){
+    throw 'Close Search WV windows before rebuilding. No sessions are force-closed.'
+}
+if(Test-Path -LiteralPath $out){
+    Write-Host "Cleaning build cache: $out" -ForegroundColor Yellow
+    Remove-Item -LiteralPath $out -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+
 $cmake=(Get-Command cmake.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if(!$cmake){
     $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -107,14 +119,6 @@ if(!$cmake){throw 'Install CMake 3.24+ and Visual Studio 2022 Desktop developmen
 function Invoke-SearchBuild {
     & $cmake @args
     if($LASTEXITCODE -ne 0){throw "CMake failed ($LASTEXITCODE). See the first error above."}
-}
-$caches=@("$out\swv-native\CMakeCache.txt","$root\build\CMakeCache.txt","$Project\build\CMakeCache.txt","$Project\out\build\x64-Release\CMakeCache.txt")
-foreach($file in $caches){
-    if(!(Test-Path -LiteralPath $file)){continue}
-    foreach($line in Get-Content -LiteralPath $file){
-        if($line -match '^GOOSE_COMPILER:[^=]+=(.*)$' -and (Test-Path -LiteralPath $Matches[1]) -and !$GooseCompiler){$GooseCompiler=$Matches[1]}
-        if($line -match '^WEBVIEW2_SDK_DIR:[^=]+=(.*)$' -and (Test-Path -LiteralPath $Matches[1]) -and !$WebView2SdkDir){$WebView2SdkDir=$Matches[1]}
-    }
 }
 if($GooseCompiler -and !(Test-Path -LiteralPath $GooseCompiler -PathType Leaf)){$GooseCompiler=$null}
 if(!$GooseCompiler){
@@ -174,9 +178,6 @@ else{
 if(!(Test-Path -LiteralPath $Aria2Path -PathType Leaf)){throw "aria2c.exe not found: $Aria2Path"}
 $obj=Join-Path $out 'swv-native'
 $exe=Join-Path $out 'Release\Search WV.exe'
-if(Get-Process -Name 'Search WV','SearchWV' -ErrorAction SilentlyContinue){
-    throw 'Close Search WV windows before rebuilding. No sessions are force-closed.'
-}
 function Build-SearchWVRelease([string]$Compiler){
     $compilerArg=if($Compiler){"-DGOOSE_COMPILER:FILEPATH=$Compiler"}else{'-DGOOSE_COMPILER:STRING=OFF'}
     Invoke-SearchBuild -S $root -B $obj -G 'Visual Studio 17 2022' -A x64 "-DWEBVIEW2_SDK_DIR:PATH=$WebView2SdkDir" $compilerArg "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY:PATH=$out" '-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded'

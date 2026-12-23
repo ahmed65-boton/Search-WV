@@ -23,12 +23,13 @@ Search WV has a Win32 C shell and WebView2 adapter with fully custom native Sear
 | New window or private window | Ctrl+N or Ctrl+Shift+N |
 | Bookmark current page or remove it | Ctrl+D |
 | Open and remove bookmarks | Ctrl+Shift+B |
-| Window history | Ctrl+H |
+| Window history | Ctrl+H (dedicated persistent History page) |
 | Reopen last closed page | Ctrl+Shift+T |
 | Find in page | Ctrl+F (type to search, Enter/Shift+Enter next/previous, Esc close) |
 | Reader mode | Ctrl+Shift+R (preference is remembered per site) |
 | Tab quick switcher | Ctrl+Shift+A (type to filter, Up/Down and Enter) |
 | Page zoom | Ctrl++ / Ctrl+- / Ctrl+0 to reset |
+| Downloads | Ctrl+J (dedicated Downloads panel) |
 | Enter or leave fullscreen | F11 or Esc |
 | Stop loading | Click the X in place of Reload or press Esc |
 | Move, mute or close a tab | Drag and drop, right-click, or middle-click |
@@ -169,7 +170,7 @@ Close Search WV first. Run `.\SearchWV.ps1` from any directory:
 
 What the master script does:
 
-- Default: builds `build\Release\Search WV.exe` and copies `aria2c.exe` beside it, then launches unless `-NoLaunch` is passed. It reuses a previous build's Goose and WebView2 SDK paths when found, and downloads the WebView2 SDK and aria2c when they are not already available.
+- Default: deletes the entire `build` folder and performs a fresh clean build to `build\Release\Search WV.exe`, copies `aria2c.exe` beside it, then launches unless `-NoLaunch` is passed. It automatically locates Goose and the WebView2 SDK and downloads dependencies only when they are not already available.
 - It fetches and SHA-256 verifies the official aria2 1.37.0 Windows x64 release when no `-Aria2Path` is supplied.
 - `-SkipRegistration` skips browser registration. By default it registers HTTP and HTTPS support for the current Windows user and preserves the default browser choice. Use the browser menu to open Windows Default apps.
 - `-Export` builds and creates `Search WV-portable.zip` (or `-ExportPath`), with a fixed WebView2 runtime (or `-WebView2RuntimeDir`), aria2c, its license notices and its source archive. Export skips registration and launch. The archive is large because the browser runtime is included.

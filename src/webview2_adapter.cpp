@@ -1117,6 +1117,7 @@ static void setup_events(const std::shared_ptr<Tab> &tab) {
                 else if(ctrl&&(key=='0'||key==VK_NUMPAD0))action=A_ZOOM_RESET;
                 else if(ctrl&&key=='N')action=shift?A_PRIVATE:A_WINDOW;
                 else if(ctrl&&key=='H')action=A_HISTORY;
+                else if(ctrl&&key=='J')action=A_DOWNLOAD;
                 else if(ctrl&&key=='D')action=A_BOOKMARK;
                 else if(ctrl&&shift&&key=='B')action=A_BOOKS;
                 else if(ctrl&&key=='T')action=shift?A_REOPEN:A_NEW_TAB;

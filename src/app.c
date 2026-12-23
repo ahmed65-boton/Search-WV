@@ -46,6 +46,11 @@ static int theme = 0;
 static int provider = 0;
 static int hot = A_NONE, pressed = A_NONE;
 static BOOL settings = FALSE, performancePage=FALSE, experimental=FALSE;
+static BOOL historyPage=FALSE;
+#define HISTORY_LIMIT 200
+static wchar_t historyURLs[HISTORY_LIMIT][8192];
+static int historyCount=0;
+static RECT historyClearRect,historyRowRect[HISTORY_LIMIT];
 static DWORD tuning[P_COUNT]={0,1,0,1,0,0,0};
 static const DWORD choices[P_COUNT]={3,2,3,2,3,2,2};
 static const wchar_t *keys[P_COUNT]={L"Prewarm",L"InactiveMode",L"RecentTabs",
@@ -87,6 +92,7 @@ static int scrollSettings,scrollMax;
 static void find_show(void);
 static void find_close(void);
 static void find_apply(BOOL restart,BOOL backwards);
+static void toggle_full(void);
 static void tab_switcher_show(void);
 static int S(int n);
 static RECT R(int,int,int,int);
@@ -204,6 +210,59 @@ static void save_preferences(void) {
         (BYTE*)folder, (DWORD)((wcslen(folder) + 1) * sizeof(wchar_t)));
 
     RegCloseKey(key);
+}
+
+static void history_load(void) {
+    historyCount=0;
+    if(privateWindow)return;
+    HKEY key=NULL;
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Search WV",0,KEY_QUERY_VALUE,&key)!=ERROR_SUCCESS)return;
+    DWORD bytes=0,type=0;
+    if(RegQueryValueExW(key,L"History",NULL,&type,NULL,&bytes)!=ERROR_SUCCESS||type!=REG_MULTI_SZ||bytes<sizeof(wchar_t)||bytes>HISTORY_LIMIT*8192*sizeof(wchar_t)){
+        RegCloseKey(key);return;
+    }
+    wchar_t *data=(wchar_t*)malloc(bytes+sizeof(wchar_t));
+    if(!data){RegCloseKey(key);return;}
+    if(RegQueryValueExW(key,L"History",NULL,&type,(BYTE*)data,&bytes)==ERROR_SUCCESS){
+        data[bytes/sizeof(wchar_t)]=0;
+        wchar_t *p=data;
+        while(*p&&historyCount<HISTORY_LIMIT){
+            wcsncpy_s(historyURLs[historyCount],8192,p,_TRUNCATE);
+            historyCount++;
+            p+=wcslen(p)+1;
+        }
+    }
+    free(data);RegCloseKey(key);
+}
+
+static void history_save(void) {
+    if(privateWindow)return;
+    HKEY key=NULL;
+    if(RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\Search WV",0,NULL,0,KEY_SET_VALUE,NULL,&key,NULL)!=ERROR_SUCCESS)return;
+    if(!historyCount){RegDeleteValueW(key,L"History");RegCloseKey(key);return;}
+    size_t bytes=sizeof(wchar_t);
+    for(int i=0;i<historyCount;i++)bytes+=(wcslen(historyURLs[i])+1)*sizeof(wchar_t);
+    wchar_t *data=(wchar_t*)malloc(bytes);
+    if(!data){RegCloseKey(key);return;}
+    wchar_t *p=data;
+    for(int i=0;i<historyCount;i++){size_t n=wcslen(historyURLs[i]);memcpy(p,historyURLs[i],(n+1)*sizeof(wchar_t));p+=n+1;}
+    *p=0;
+    RegSetValueExW(key,L"History",0,REG_MULTI_SZ,(const BYTE*)data,(DWORD)(bytes));
+    free(data);RegCloseKey(key);
+}
+
+static void history_record(const wchar_t *url) {
+    if(privateWindow||!url||(!wcsncmp(url,L"https://",8)?(wcslen(url)<=8):(!wcsncmp(url,L"http://",7)?(wcslen(url)<=7):TRUE)))return;
+    for(int i=0;i<historyCount;i++){
+        if(!_wcsicmp(historyURLs[i],url)){
+            if(i){memmove(historyURLs+1,historyURLs,i*sizeof(historyURLs[0]));wcsncpy_s(historyURLs[0],8192,url,_TRUNCATE);history_save();}
+            return;
+        }
+    }
+    if(historyCount<HISTORY_LIMIT)historyCount++;
+    if(historyCount>1)memmove(historyURLs+1,historyURLs,(historyCount-1)*sizeof(historyURLs[0]));
+    wcsncpy_s(historyURLs[0],8192,url,_TRUNCATE);
+    history_save();
 }
 
 static BOOL is_dark(void) {
@@ -533,6 +592,35 @@ static void option(HDC dc, int action, int icon,
             r.top+(r.bottom-r.top-S(15))/2, S(15), c.accent);
 }
 
+static void paint_history(HDC dc) {
+    int x=panel.left,w=panel.right-panel.left;
+    text(dc,R(x,S(111),w-S(202),S(35)),L"History",headingFont,c.text,DT_LEFT);
+    historyClearRect=R(x+w-S(142),S(111),S(142),S(36));
+    rounded(dc,historyClearRect,hot==A_RESET?c.hover:c.card,c.border,10);
+    text(dc,historyClearRect,L"Clear history",titleFont,c.muted,DT_CENTER);
+
+    RECT viewport;GetClientRect(window,&viewport);
+    int contentHeight=viewport.bottom-S(86);
+    scrollMax=historyCount>0?((historyCount*S(58)+S(158))-contentHeight):0;
+    if(scrollMax<0)scrollMax=0;
+
+    if(!historyCount){
+        rounded(dc,R(x,S(158),w,S(88)),c.card,c.border,14);
+        text(dc,R(x+S(16),S(176),w-S(32),S(40)),L"No browsing history yet",bodyFont,c.muted,DT_CENTER);
+        return;
+    }
+
+    ZeroMemory(historyRowRect,sizeof(historyRowRect));
+    for(int i=0;i<historyCount;i++){
+        int y=S(158)+i*S(58)-scrollSettings;
+        if(y+S(48)<S(86)||y>viewport.bottom)continue;
+        RECT row=R(x,y,w,S(48));historyRowRect[i]=row;
+        rounded(dc,row,c.card,c.border,12);
+        text(dc,R(row.left+S(14),row.top+S(4),w-S(28),S(20)),L"Visited page",bodyFont,c.muted,DT_LEFT);
+        text(dc,R(row.left+S(14),row.top+S(22),w-S(28),S(22)),historyURLs[i],titleFont,c.text,DT_LEFT);
+    }
+}
+
 static void paint_settings(HDC dc) {
     int x = panel.left, w = panel.right-panel.left;
 
@@ -794,7 +882,7 @@ static void paint(HWND hwnd, HDC dc) {
             int saved=SaveDC(dc);
             IntersectClipRect(dc,0,S(86),r.right,r.bottom);
             SetViewportOrgEx(dc,0,-scrollSettings,NULL);
-            paint_settings(dc);RestoreDC(dc,saved);
+            if(historyPage)paint_history(dc);else paint_settings(dc);RestoreDC(dc,saved);
             if(scrollMax){
                 int height=r.bottom-S(86),thumb=MulDiv(height,height,height+scrollMax);
                 fill(dc,R(r.right-S(8),S(86)+MulDiv(scrollSettings,height-thumb,scrollMax),S(4),thumb),c.accent);
@@ -918,8 +1006,22 @@ void browser_source(const wchar_t *url) {
         SetWindowTextW(address,url);
 }
 
+static void toggle_history(BOOL on) {
+    if(on&&findOpen)find_close();
+    if(full)toggle_full();
+    settings=on;
+    historyPage=on;
+    performancePage=FALSE;
+    scrollSettings=0;
+    hot=A_NONE;
+    layout();
+    if(on)SetFocus(window);else view_focus();
+    InvalidateRect(window,NULL,FALSE);
+}
+
 static void toggle_settings(BOOL on) {
     scrollSettings=0;
+    historyPage=FALSE;
     if(on&&findOpen) {
         findOpen=FALSE;
         findHasQuery=FALSE;
@@ -1065,6 +1167,8 @@ static void tab_remove(int index) {
 
 void browser_tab_source(int id,const wchar_t *url) {
     if(!url)return;
+    if(url[0]&&wcscmp(url,L"about:blank")&&privateWindow==FALSE)
+        history_record(url);
 
     for(int i=0;i<tabCount;++i) {
         if(tabs[i].id!=id)continue;
@@ -1135,6 +1239,7 @@ static void action(int a) {
     if(a==A_ZOOM_IN){view_zoom(1);return;}
     if(a==A_ZOOM_OUT){view_zoom(-1);return;}
     if(a==A_ZOOM_RESET){view_zoom(0);return;}
+    if(a==A_HISTORY){toggle_history(!historyPage||!settings);return;}
     if(a==A_STOP){
         if(findOpen)find_close();
         else if(full)toggle_full();
@@ -1244,7 +1349,12 @@ static void action(int a) {
         /* SWVD_TOOLBAR_V1 */
         swvd_show(window);
         break;
-    case A_SETTINGS: toggle_settings(!settings); break;
+    case A_HISTORY:
+        toggle_history(!historyPage||!settings);
+        break;
+    case A_SETTINGS:
+        toggle_settings(!settings);
+        break;
     case A_MINIMIZE: ShowWindow(window,SW_MINIMIZE); break;
     case A_MAXIMIZE:
         ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);
@@ -1606,6 +1716,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         wcscpy_s(tabs[0].title,128,L"New tab");
 
         load_preferences();
+        history_load();
         if(privateWindow)folder[0]=0;
         apply_theme();
         fonts();
@@ -1800,6 +1911,24 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             ReleaseCapture();move_tab(from,to);return 0;
         }
         pressed=A_NONE;
+
+        if(historyPage&&PtInRect(&historyClearRect,p)){
+            historyCount=0;
+            history_save();
+            scrollSettings=0;
+            InvalidateRect(hwnd,NULL,FALSE);
+            if(GetCapture()==hwnd)ReleaseCapture();
+            return 0;
+        }
+        if(historyPage){
+            for(int i=0;i<HISTORY_LIMIT;i++){
+                if(!IsRectEmpty(&historyRowRect[i])&&PtInRect(&historyRowRect[i],p)){
+                    if(i>=0&&i<historyCount){toggle_history(FALSE);open_page(historyURLs[i]);view_focus();}
+                    if(GetCapture()==hwnd)ReleaseCapture();
+                    return 0;
+                }
+            }
+        }
 
         if(GetCapture()==hwnd)ReleaseCapture();
         if(a && a==previous)action(a);
@@ -2015,6 +2144,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
                 ctrl&&shift&&msg.wParam=='T'?A_REOPEN:
                 ctrl&&msg.wParam=='N'?(shift?A_PRIVATE:A_WINDOW):
                 ctrl&&msg.wParam=='H'?A_HISTORY:
+                ctrl&&msg.wParam=='J'?A_DOWNLOAD:
                 ctrl&&msg.wParam=='D'?A_BOOKMARK:
                 ctrl&&shift&&msg.wParam=='B'?A_BOOKS:A_NONE;
             if(special){action(special);continue;}

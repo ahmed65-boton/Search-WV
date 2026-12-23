@@ -152,6 +152,7 @@ extern "C" void view_menu(int a,POINT pt){
             AppendMenuW(m,MF_STRING|(nativePasswords?MF_CHECKED:0),800,L"WebView2 password prompts");
         }
         AppendMenuW(m,MF_STRING,A_INFO,L"Connection and permissions");
+        AppendMenuW(m,MF_STRING,A_DOWNLOAD,L"Downloads\tCtrl+J");
         AppendMenuW(m,MF_STRING,A_FIND,L"Find in page\tCtrl+F");
         AppendMenuW(m,MF_STRING,A_ZOOM_IN,L"Zoom in\tCtrl++");
         AppendMenuW(m,MF_STRING,A_ZOOM_OUT,L"Zoom out\tCtrl+-");
@@ -180,6 +181,7 @@ extern "C" void view_menu(int a,POINT pt){
         }
     }else if(a==A_WINDOW||a==A_PRIVATE)library_ui::window(a==A_PRIVATE);
     else if(a==A_INFO)permissions(pt);
+    else if(a==A_DOWNLOAD){swvd_show(parent);return;}
     else if(a==A_FULL||a==A_FIND||a==A_ZOOM_IN||a==A_ZOOM_OUT||a==A_ZOOM_RESET||a==A_READER||a==A_TAB_SWITCHER)PostMessageW(parent,SWV_ACTION,a,0);
     else if(a==A_BOOKMARK)toggle(read(current()));
     else if(a==A_REOPEN){
@@ -187,8 +189,10 @@ extern "C" void view_menu(int a,POINT pt){
         auto e=closed.front();int old=active;
         browser_open(e.url.c_str());
         if(active!=old)closed.erase(closed.begin());
-    }else if(a==A_HISTORY||a==A_BOOKS){
-        bool saved=a==A_BOOKS;
+    }else if(a==A_HISTORY){
+        PostMessageW(parent,SWV_ACTION,A_HISTORY,0);
+    }else if(a==A_BOOKS){
+        bool saved=true;
         if(saved&&swv_private()){note(L"Bookmarks are disabled in private windows.");return;}
         auto list=saved?books():history;
         if(list.empty()){note(saved?L"No bookmarks. Press Ctrl+D to save a page.":L"No pages visited yet.");return;}
