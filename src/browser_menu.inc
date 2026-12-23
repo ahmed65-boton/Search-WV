@@ -157,6 +157,8 @@ extern "C" void view_menu(int a,POINT pt){
         AppendMenuW(m,MF_STRING,A_ZOOM_OUT,L"Zoom out\tCtrl+-");
         AppendMenuW(m,MF_STRING,A_ZOOM_RESET,L"Reset zoom\tCtrl+0");
         AppendMenuW(m,MF_STRING,A_FULL,L"Fullscreen\tF11");
+        AppendMenuW(m,MF_STRING|(view_reader_enabled()?MF_CHECKED:0),A_READER,L"Reader mode\tCtrl+Shift+R");
+        AppendMenuW(m,MF_STRING,A_TAB_SWITCHER,L"Switch tabs\tCtrl+Shift+A");
         a=pick(m,pt);
     }
     if(a==801){browser_tab_list(pt);return;}
@@ -178,7 +180,7 @@ extern "C" void view_menu(int a,POINT pt){
         }
     }else if(a==A_WINDOW||a==A_PRIVATE)library_ui::window(a==A_PRIVATE);
     else if(a==A_INFO)permissions(pt);
-    else if(a==A_FULL||a==A_FIND||a==A_ZOOM_IN||a==A_ZOOM_OUT||a==A_ZOOM_RESET)PostMessageW(parent,SWV_ACTION,a,0);
+    else if(a==A_FULL||a==A_FIND||a==A_ZOOM_IN||a==A_ZOOM_OUT||a==A_ZOOM_RESET||a==A_READER||a==A_TAB_SWITCHER)PostMessageW(parent,SWV_ACTION,a,0);
     else if(a==A_BOOKMARK)toggle(read(current()));
     else if(a==A_REOPEN){
         if(closed.empty()){note(L"No closed web tabs in this window.");return;}

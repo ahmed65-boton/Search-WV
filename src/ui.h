@@ -19,7 +19,8 @@ enum {
     A_SYSTEM, A_LIGHT, A_DARK, A_GOOGLE, A_DDG,
     A_FOLDER, A_RESET, A_FOCUS, A_NEW_TAB, A_CLOSE_TAB, A_NEXT_TAB, A_PREV_TAB, A_ACCOUNTS, A_PERF, A_P0, A_P1, A_P2, A_P3, A_P4, A_P5, A_P6, A_SWV_EXPERIMENTS, A_SWV_GAME, A_SWV_SCROLL, A_ADAPTIVE, A_MENU, A_INFO, A_REOPEN, A_FULL, A_WINDOW, A_PRIVATE,
     A_BOOKMARK, A_HISTORY, A_BOOKS, A_STOP, A_LINK0,A_LINK1,A_LINK2,A_LINK3,A_LINK4,A_LINK5,
-    A_FIND, A_ZOOM_IN, A_ZOOM_OUT, A_ZOOM_RESET, A_COUNT
+    A_FIND, A_ZOOM_IN, A_ZOOM_OUT, A_ZOOM_RESET,
+    A_READER, A_TAB_SWITCHER, A_COUNT
 };
 
 enum { P_START, P_IDLE, P_KEEP, P_MEMORY, P_LIMIT, P_TRANSLATE, P_HINTS, P_COUNT };
@@ -79,6 +80,8 @@ void view_reload(void);
 void view_focus(void);
 void view_zoom(int direction);
 void view_find(const wchar_t *term,BOOL backwards,BOOL restart);
+void view_reader_toggle(void);
+BOOL view_reader_enabled(void);
 int view_session_load(wchar_t *buffer,int capacity);
 void view_preferences(int theme, const wchar_t *folder);
 void view_downloads(void);

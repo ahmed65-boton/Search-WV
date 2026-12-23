@@ -10,6 +10,7 @@ void swvd_shutdown(void);
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <stdbool.h>
 #ifdef SWV_SEARCH_FALLBACK
 #include "search_fallback.h"
 #else
@@ -86,6 +87,7 @@ static int scrollSettings,scrollMax;
 static void find_show(void);
 static void find_close(void);
 static void find_apply(BOOL restart,BOOL backwards);
+static void tab_switcher_show(void);
 static int S(int n);
 static RECT R(int,int,int,int);
 static void quick_layout(void){
@@ -1128,6 +1130,8 @@ static void action(int a) {
     if(full&&(a==A_SETTINGS||a==A_HOME||a==A_FOCUS||a==A_FIND))toggle_full();
     if(a==A_FULL){toggle_full();return;}
     if(a==A_FIND){find_show();return;}
+    if(a==A_READER){view_reader_toggle();return;}
+    if(a==A_TAB_SWITCHER){tab_switcher_show();return;}
     if(a==A_ZOOM_IN){view_zoom(1);return;}
     if(a==A_ZOOM_OUT){view_zoom(-1);return;}
     if(a==A_ZOOM_RESET){view_zoom(0);return;}
@@ -1407,6 +1411,106 @@ static int tab_at(POINT pt){
     for(int i=0;i<tabCount;i++)if(PtInRect(&tabRect[i],pt))return i;
     return -1;
 }
+static HWND tabSwitcher;
+static wchar_t switchQuery[256];
+static int switchIds[MAX_TABS], switchCount;
+static int switchSelected, switchOffset;
+
+static bool switch_contains(const wchar_t *text,const wchar_t *query) {
+    if(!*query)return TRUE;
+    wchar_t lowerText[128],lowerQuery[256];
+    wcsncpy_s(lowerText,128,text,127);lowerText[127]=0;
+    wcsncpy_s(lowerQuery,256,query,255);lowerQuery[255]=0;
+    _wcslwr_s(lowerText,128);_wcslwr_s(lowerQuery,256);
+    return wcsstr(lowerText,lowerQuery)!=NULL;
+}
+
+static void switch_filter(void) {
+    switchCount=0;
+    for(int i=0;i<tabCount && switchCount<MAX_TABS;i++) {
+        wchar_t *title=tabs[i].title;
+        if(switch_contains(title,switchQuery))
+            switchIds[switchCount++]=tabs[i].id;
+    }
+    if(switchSelected>=switchCount)switchSelected= switchCount?switchCount-1:0;
+}
+
+static void switch_paint(HWND w) {
+    PAINTSTRUCT ps;HDC target=BeginPaint(w,&ps);
+    RECT r;GetClientRect(w,&r);int width=r.right,height=r.bottom;
+    HDC dc=CreateCompatibleDC(target);HBITMAP bmp=CreateCompatibleBitmap(target,width,height);
+    HGDIOBJ old=SelectObject(dc,bmp);
+    fill(dc,r,c.bg);
+
+    RECT search=R(S(18),S(18),width-S(36),S(48));
+    rounded(dc,search,c.field,c.border,18);
+    svg_draw(dc,SVG_SEARCH,search.left+S(14),search.top+S(15),S(18),c.accent);
+    wchar_t searchText[270];
+    swprintf_s(searchText,270,L"%ls%ls",switchQuery[0]?switchQuery:L"Search open tabs",switchQuery[0]?L"":L"");
+    RECT textRect=R(search.left+S(43),search.top,S(search.right-search.left-S(58)),S(48));
+    text(dc,textRect,searchText,bodyFont,switchQuery[0]?c.text:c.muted,DT_LEFT);
+
+    int visible=(height-S(82))/S(52);if(visible<1)visible=1;
+    int end=switchOffset+visible;if(end>switchCount)end=switchCount;
+    for(int i=switchOffset;i<end;i++) {
+        int row=i-switchOffset;RECT card=R(S(18),S(82)+row*S(52),width-S(36),S(46));
+        BOOL selected=i==switchSelected;
+        rounded(dc,card,selected?c.selected:c.card,selected?c.accent:c.border,14);
+        int tabIndex=index_for(switchIds[i]);
+        if(tabIndex>=0) {
+            RECT label=R(card.left+S(14),card.top,S(card.right-card.left-S(28)),S(46));
+            text(dc,label,tabs[tabIndex].title[0]?tabs[tabIndex].title:L"New tab",bodyFont,selected?c.accent:c.text,DT_LEFT);
+        }
+    }
+    if(!switchCount) {
+        RECT empty=R(S(18),S(82),width-S(36),S(70));
+        text(dc,empty,L"No matching tabs",bodyFont,c.muted,DT_CENTER);
+    }
+    BitBlt(target,0,0,width,height,dc,0,0,SRCCOPY);
+    SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);EndPaint(w,&ps);
+}
+
+static LRESULT CALLBACK tab_switcher_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    switch(msg) {
+    case WM_CREATE: {
+        HRGN region=CreateRoundRectRgn(0,0,621,421,S(24),S(24));
+        if(region){SetWindowRgn(w,region,TRUE);}
+        return 0;
+    }
+    case WM_ERASEBKGND:return 1;
+    case WM_PAINT:switch_paint(w);return 0;
+    case WM_KEYDOWN:
+        if(wp==VK_ESCAPE){DestroyWindow(w);return 0;}
+        if(wp==VK_RETURN){if(switchCount&&switchSelected>=0)tab_select(index_for(switchIds[switchSelected]));DestroyWindow(w);return 0;}
+        if(wp==VK_DOWN||wp==VK_UP){
+            if(switchCount){switchSelected=(switchSelected+(wp==VK_DOWN?1:-1)+switchCount)%switchCount;if(switchSelected<switchOffset)switchOffset=switchSelected;if(switchSelected>=switchOffset+5)switchOffset=switchSelected-4;InvalidateRect(w,NULL,FALSE);}return 0;
+        }
+        break;
+    case WM_CHAR:
+        if(wp==VK_BACK) {if(switchQuery[0])switchQuery[wcslen(switchQuery)-1]=0;}
+        else if(wp>=32 && wcslen(switchQuery)<255) {size_t n=wcslen(switchQuery);switchQuery[n]=(wchar_t)wp;switchQuery[n+1]=0;}
+        switchFilterError: switch_filter();switchOffset=0;switchSelected=0;InvalidateRect(w,NULL,FALSE);return 0;
+    case WM_ACTIVATE:
+        if(LOWORD(wp)==WA_INACTIVE){DestroyWindow(w);}
+        return 0;
+    case WM_LBUTTONUP:{
+        POINT p={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int visible=6;if(visible<1)visible=1;
+        for(int i=switchOffset;i<switchOffset+visible&&i<switchCount;i++){RECT card=R(S(18),S(82)+(i-switchOffset)*S(52),0,0);card.right=S(620)-S(36);card.bottom=card.top+S(46);if(PtInRect(&card,p)){tab_select(index_for(switchIds[i]));DestroyWindow(w);break;}}return 0;}
+    case WM_DESTROY:tabSwitcher=NULL;return 0;
+    }
+    return DefWindowProcW(w,msg,wp,lp);
+}
+
+static void tab_switcher_show(void) {
+    if(tabSwitcher&&IsWindow(tabSwitcher)){SetFocus(tabSwitcher);return;}
+    static ATOM atom=0;if(!atom){WNDCLASSEXW wc={sizeof(wc)};wc.lpfnWndProc=tab_switcher_proc;wc.hInstance=GetModuleHandleW(NULL);wc.lpszClassName=L"SearchWV.TabSwitcher";wc.hCursor=LoadCursorW(NULL,IDC_ARROW);wc.style=CS_DROPSHADOW;atom=RegisterClassExW(&wc);}
+    switchQuery[0]=0;switchSelected=0;switchOffset=0;switch_filter();
+    RECT r;GetClientRect(window,&r);POINT origin={};ClientToScreen(window,&origin);
+    int width=S(620),height=S(420);int x=origin.x+(r.right-width)/2,y=origin.y+(r.bottom-height)/2;
+    tabSwitcher=CreateWindowExW(WS_EX_TOOLWINDOW,L"SearchWV.TabSwitcher",L"Switch tabs",WS_POPUP,x,y,width,height,window,NULL,GetModuleHandleW(NULL),NULL);
+    if(!tabSwitcher)return;ShowWindow(tabSwitcher,SW_SHOW);SetActiveWindow(tabSwitcher);SetFocus(tabSwitcher);UpdateWindow(tabSwitcher);
+}
+
 void browser_tab_list(POINT pt){
     HMENU m=CreatePopupMenu();
     int ids[MAX_TABS],n=tabCount;
@@ -1937,6 +2041,16 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
 
             if(ctrl && msg.wParam=='F') {
                 action(A_FIND);
+                continue;
+            }
+
+            if(ctrl && shift && msg.wParam=='R') {
+                action(A_READER);
+                continue;
+            }
+
+            if(ctrl && shift && msg.wParam=='A') {
+                action(A_TAB_SWITCHER);
                 continue;
             }
 

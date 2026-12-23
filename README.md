@@ -26,6 +26,8 @@ Search WV has a Win32 C shell and WebView2 adapter with fully custom native Sear
 | Window history | Ctrl+H |
 | Reopen last closed page | Ctrl+Shift+T |
 | Find in page | Ctrl+F (type to search, Enter/Shift+Enter next/previous, Esc close) |
+| Reader mode | Ctrl+Shift+R (preference is remembered per site) |
+| Tab quick switcher | Ctrl+Shift+A (type to filter, Up/Down and Enter) |
 | Page zoom | Ctrl++ / Ctrl+- / Ctrl+0 to reset |
 | Enter or leave fullscreen | F11 or Esc |
 | Stop loading | Click the X in place of Reload or press Esc |
@@ -36,6 +38,8 @@ Search WV has a Win32 C shell and WebView2 adapter with fully custom native Sear
 
 Additional controls:
 
+- Reader mode removes page chrome and presents article content in a clean, focused light or dark layout. Ctrl+Shift+R toggles it, and the preference is remembered by site under `Software\Search WV\ReaderSites`.
+- Ctrl+Shift+A opens the custom Search WV tab switcher. Type to filter open tabs, use Up/Down to choose, and press Enter to switch.
 - Fullscreen removes the title bar, toolbar and window borders, places the window above the taskbar on the active monitor, and sizes the page to the full monitor area. F11 or Esc restores the original position, size and maximized state. Ctrl+F or navigation actions leave fullscreen when the toolbar is needed.
 - Normal windows save up to 32 open web tab URLs and restore them on the next launch, in tab-ID order (custom dragged order is not saved). An explicit URL argument opens in a new tab alongside the restored session. Private windows are neither saved nor restored. Only URLs are restored; forms and back/forward history are not. The session list is stored in `HKCU\Software\Search WV\Session`.
 - Right-click a tab to pin or unpin it for the current window. Pins stay together on the left. Use All tabs in the three-dot menu for hidden tabs. A window supports 128 tabs.

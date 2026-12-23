@@ -59,6 +59,7 @@ struct Tab {
     ComPtr<ICoreWebView2Find> find;
     bool findWired=false;
     EventRegistrationToken findCountToken{},findActiveToken{};
+    bool reader=false;
 };
 
 static HWND parent;
@@ -97,6 +98,8 @@ static ComPtr<ICoreWebView2Profile> sessionProfile;
 static int active=1;
 static int theme=0;
 static double zoomFactor=1.0;
+static bool closing=false;
+static std::shared_ptr<Tab> current();
 
 static void save_session();
 static bool session_url(const std::wstring& url){
@@ -106,8 +109,110 @@ static bool session_url(const std::wstring& url){
     return url.rfind(L"ftp://",0)==0&&url.size()>6;
 }
 
+static std::wstring reader_host(const std::wstring& url) {
+    size_t colon=url.find(L':');
+    if(colon==std::wstring::npos)return {};
+    size_t start=url.find(L"//",colon);
+    if(start==std::wstring::npos)return {};
+    start+=2;
+    size_t end=url.find_first_of(L"/ ?#",start);
+    std::wstring host=url.substr(start,end==std::wstring::npos?end:end-start);
+    for(auto& ch:host)ch=(wchar_t)towlower(ch);
+    return host;
+}
+
+static bool reader_preferred(const std::wstring& host) {
+    if(host.empty()||swv_private())return false;
+    DWORD value=0,bytes=sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER,L"Software\\Search WV\\ReaderSites",
+        host.c_str(),RRF_RT_REG_DWORD,nullptr,&value,&bytes)==ERROR_SUCCESS&&value!=0;
+}
+
+static void reader_preference(const std::wstring& host,bool enabled) {
+    if(host.empty()||swv_private())return;
+    HKEY key=nullptr;
+    if(RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\Search WV\\ReaderSites",0,nullptr,
+        0,KEY_SET_VALUE,nullptr,&key,nullptr)!=ERROR_SUCCESS)return;
+    DWORD value=enabled?1:0;
+    if(enabled)RegSetValueExW(key,host.c_str(),0,REG_DWORD,(const BYTE*)&value,sizeof(value));
+    else RegDeleteValueW(key,host.c_str());
+    RegCloseKey(key);
+}
+
+static void reader_execute(const std::shared_ptr<Tab>& tab,bool enable) {
+    if(!tab||!tab->web)return;
+
+    std::wstring script;
+    if(enable) {
+        bool dark=(theme==2);
+        if(theme==0) {
+            DWORD light=1,size=sizeof(light);
+            RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&size);
+            dark=!light;
+        }
+        const wchar_t* bg=dark?L"#0c1114":L"#f5f7f8";
+        const wchar_t* fg=dark?L"#dce6e8":L"#1b272b";
+        const wchar_t* accent=dark?L"#86bbaf":L"#237566";
+
+        script=L"(function(){"
+        L"if(window.__swvReader)return;"
+        L"var candidates=Array.from(document.querySelectorAll('article,main,[role=main],.post,.entry-content,.article'));"
+        L"var source=candidates.sort(function(a,b){return b.innerText.length-a.innerText.length;})[0]||document.body;"
+        L"if(!source)return;"
+        L"window.__swvReader={body:document.body.innerHTML};"
+        L"var clone=source.cloneNode(true);"
+        L"clone.querySelectorAll('nav,aside,header,footer,form,button,script,style,[role=navigation],[role=banner],[role=complementary],.ad,.ads,.advert,.cookie,.newsletter,.share,.social').forEach(function(n){n.remove();});"
+        L"var title=document.querySelector('h1')?document.querySelector('h1').innerText:(document.title||'');"
+        L"var escape=document.createElement('span');escape.textContent=title;"
+        L"document.body.innerHTML='<main id=\"swv-reader\"><article><h1>'+escape.innerHTML+'</h1>'+clone.innerHTML+'</article></main>';"
+        L"var style=document.createElement('style');style.id='swv-reader-style';"
+        L"style.textContent='html,body{margin:0!important;padding:0!important;background:"+std::wstring(bg)+
+        L"!important;color:"+std::wstring(fg)+L"!important}body>*:not(#swv-reader){display:none!important}"
+        L"#swv-reader{min-height:100vh;box-sizing:border-box;padding:72px 24px 96px;background:"+std::wstring(bg)+
+        L"!important}#swv-reader article{max-width:760px;margin:auto;font-family:Georgia,Segoe UI,serif;font-size:21px;line-height:1.72}"
+        L"#swv-reader h1{font-family:Segoe UI,Arial,sans-serif;font-size:42px;line-height:1.12;margin:0 0 32px;font-weight:700}"
+        L"#swv-reader h2,#swv-reader h3{font-family:Segoe UI,Arial,sans-serif;line-height:1.25;margin-top:1.4em}"
+        L"#swv-reader p{margin:0 0 1.15em}#swv-reader img,video,pre,figure{max-width:100%!important;height:auto!important}"
+        L"#swv-reader a{color:"+std::wstring(accent)+L"!important}#swv-reader pre{overflow:auto;padding:16px;border-radius:12px}';"
+        L"document.head.appendChild(style);"
+        L"window.scrollTo(0,0);})();";
+    } else {
+        script=L"(function(){if(!window.__swvReader)return;var s=document.getElementById('swv-reader-style');if(s)s.remove();document.body.innerHTML=window.__swvReader.body;delete window.__swvReader;window.scrollTo(0,0);})();";
+    }
+
+    tab->reader=enable;
+    tab->web->ExecuteScript(script.c_str(),nullptr);
+}
+
+static void reader_apply_preference(const std::shared_ptr<Tab>& tab) {
+    if(!tab||!tab->web)return;
+    std::wstring url;
+    LPWSTR raw=nullptr;
+    if(SUCCEEDED(tab->web->get_Source(&raw))&&raw){url=raw;CoTaskMemFree(raw);}
+    std::wstring host=reader_host(url);
+    bool enabled=reader_preferred(host);
+    if(enabled!=tab->reader)reader_execute(tab,enabled);
+}
+
+extern "C" void view_reader_toggle(void) {
+    auto tab=current();
+    if(!tab||!tab->web||closing)return;
+    std::wstring url,host;
+    LPWSTR raw=nullptr;
+    if(SUCCEEDED(tab->web->get_Source(&raw))&&raw){url=raw;CoTaskMemFree(raw);}
+    host=reader_host(url);
+    bool enabled=!tab->reader;
+    reader_execute(tab,enabled);
+    reader_preference(host,enabled);
+}
+
+extern "C" BOOL view_reader_enabled(void) {
+    auto tab=current();
+    return tab&&tab->reader?TRUE:FALSE;
+}
+
 static BOOL visible=TRUE;
-static bool closing=false;
 static bool finished=false;
 
 static RECT bounds={0,86,1000,700};
@@ -909,6 +1014,7 @@ static void setup_events(const std::shared_ptr<Tab> &tab) {
                     t->lastURL=entry.url;
                     library_ui::record(library_ui::history,entry,200);
                     save_session();
+                    reader_apply_preference(t);
                 }
                 if(!t->showing)suspend_tab(t);
                 return S_OK;
@@ -1004,6 +1110,8 @@ static void setup_events(const std::shared_ptr<Tab> &tab) {
                 if(key==VK_F11)action=A_FULL;
                 else if(key==VK_ESCAPE){PostMessageW(parent,SWV_ACTION,A_STOP,0);return S_OK;}
                 else if(ctrl&&key=='F')action=A_FIND;
+                else if(ctrl&&shift&&key=='R')action=A_READER;
+                else if(ctrl&&shift&&key=='A')action=A_TAB_SWITCHER;
                 else if(ctrl&&(key==VK_OEM_PLUS||key==VK_ADD||key=='='))action=A_ZOOM_IN;
                 else if(ctrl&&(key==VK_OEM_MINUS||key==VK_SUBTRACT||key=='-'))action=A_ZOOM_OUT;
                 else if(ctrl&&(key=='0'||key==VK_NUMPAD0))action=A_ZOOM_RESET;
