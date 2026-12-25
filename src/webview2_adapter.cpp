@@ -70,6 +70,7 @@ static DWORD startup=0, idleMode=1, keepCount=0;
 static bool lowMemory=true;
 static bool swvAdaptive=true;
 static bool swvConserve=false;
+static bool swvGaming=false;
 static unsigned long long tick=0;
 static std::wstring switches;
 static ComPtr<ICoreWebView2Controller> spare;
@@ -79,7 +80,11 @@ extern "C" void view_tuning(const DWORD* p,BOOL experiments) {
     idleMode=p[P_IDLE]?1:0;
     keepCount=p[P_KEEP]==2?3:p[P_KEEP];
     lowMemory=p[P_MEMORY]!=0;
+    swvGaming=(swv_mode_flags()&2)!=0;
     switches.clear();
+    if(swvGaming) {
+        switches=L"--renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-sync --disable-features=Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,BackgroundNetworking";
+    }
     if(!experiments)return;
     if(p[P_LIMIT])switches=p[P_LIMIT]==1?L"--renderer-process-limit=2":L"--renderer-process-limit=4";
     if(p[P_TRANSLATE]||p[P_HINTS]) {
@@ -678,6 +683,7 @@ static void update_title(const std::shared_ptr<Tab> &tab) {
 
 static ULONGLONG background_delay() {
     if(!swvAdaptive)return 0;
+    if(swvGaming)return 2000;
     if(swvConserve)return 5000;
     return idleMode==1 && lowMemory ? 15000 : 30000;
 }
@@ -2088,7 +2094,7 @@ extern "C" void swv_perf_poll(BOOL dashboard) {
 
     swv_adaptive::sample_system();
 
-    if(swvConserve&&spare) {
+    if((swvConserve||swvGaming)&&spare) {
         spare->Close();
         spare.Reset();
     }
@@ -2109,8 +2115,23 @@ extern "C" void swv_perf_poll(BOOL dashboard) {
         if(t->id==active&&visible)
             continue;
 
-
-
+        if(swvGaming&&t->web&&!t->starting&&!t->popup&&!t->needsProfile&&
+           t->transfers.empty()&&!protected_now(t)&&t->perfHidden&&
+           now-t->perfHidden>=2000) {
+            if(t->lastURL.empty())t->pending=t->pending;
+            else t->pending=t->lastURL;
+            if(t->find)t->find->Stop();
+            t->find.Reset();
+            t->findWired=false;
+            if(t->controller)t->controller->Close();
+            t->controller.Reset();
+            t->web.Reset();
+            t->sleeping=false;
+            t->suspending=false;
+            t->ready=false;
+            t->parked=true;
+            continue;
+        }
 
         if(!idleMode||
            t->sleeping||

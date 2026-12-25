@@ -6,7 +6,7 @@ A lightweight Windows browser project named Search WV, inspired by the MIT-licen
 
 - Windows 10 and 11 x64, tuned for low-memory laptops such as the ThinkPad T440p.
 - Small enough to browse alongside games such as Roblox and Minecraft.
-- A native Win32 shell and small C core, with Goose source for the search-routing logic.
+- A native Win32 shell and small C core, with a lightweight bundled C search-routing implementation.
 - Google by default; DuckDuckGo can be selected in Preferences.
 - Downloads are saved to the Windows Downloads folder by default (or a chosen persistent folder) and managed by a single aria2c service, with cookies copied from the active WebView2 profile and pause, resume and stop controls in the Downloads panel.
 - Tabs stay suspended when idle; the Minecraft switch in Performance applies a low-memory profile; the interface stays minimal.
@@ -96,7 +96,7 @@ Open Settings > Performance. Click each row to cycle its value. Close all window
 - Recycle retains title, URL and integer scroll position in RAM. Scroll restoration runs once on a successful matching URL and can miss dynamically loaded content. Form and media checks are best effort. Reopening navigates by URL, so Back history, POST state, unsaved edits, calls and web app state may be lost. Use Suspend for work, purchases and logins.
 - Low requests reduced memory for hidden tabs. Normal leaves memory policy to WebView2. Memory targets are advisory.
 - To test Chromium switches, close every instance and run `& '.\build\Release\Search WV.exe' --experiments`. The bottom three rows are visible only in that mode. Choose a renderer hint (automatic, 2 or 4), disable Translate or disable OptimizationHints. Exit and launch with --experiments again to test. A normal launch always ignores those three preferences. These switches are experimental and can be ignored, changed or removed by the runtime. Use normal mode for daily browsing.
-- The Minecraft switch in Settings > Performance applies the low-memory profile: startup on demand, background tabs suspend, no recent tabs kept, low memory target, two requested renderers, and Translate/OptimizationHints disabled. Restart Search WV to apply it. This is the recommended mode when browsing alongside Minecraft or Roblox.
+- The Minecraft switch in Settings > Performance applies the extreme low-memory profile: on-demand startup, 15-second adaptive polling, hidden idle tabs are parked after 5 seconds, one requested renderer, low memory targets, and background networking/component/sync features disabled in addition to Translate and OptimizationHints. Downloads, audio, popups and the active tab are protected. Restart Search WV to apply it. This is the recommended mode when browsing alongside Minecraft or Roblox.
 - WebView2 is the only engine. No engine selector or additional engine binaries are included. No bitmap thumbnails or disk snapshots are created.
 
 ## Architecture and implementation notes
@@ -107,12 +107,12 @@ Open Settings > Performance. Click each row to cycle its value. Close all window
 Search WV.exe
   Win32 C shell, tabs, settings and preferences
   WebView2 adapter (thin C++/COM boundary, vault UI, downloads)
-  Goose search-routing module, compiled to C and linked into the app
+  Bundled C search-routing implementation
   WebView2 Runtime (installed Evergreen by default; fixed runtime in a portable export)
   aria2c.exe (single download service started on demand)
 ```
 
-The adapter is a narrow C++ layer because Microsoft's supported Win32 WebView2 interfaces are C++ COM interfaces. UI, settings, session lifecycle, and search policy remain in C/Goose. The project intentionally stays C plus the C++ WebView2 adapter rather than rewriting working code in one language; Goose remains optional and builds fall back to the bundled C search implementation. Keeping Chromium out of the normal build is the main size/memory optimization; WebView2 shares the system runtime. The runtime still consumes memory while a page is open, and modern sites can be resource-heavy.
+The adapter is a narrow C++ layer because Microsoft's supported Win32 WebView2 interfaces are C++ COM interfaces. UI, settings, session lifecycle, and search policy remain in C. The project intentionally stays C plus the C++ WebView2 adapter rather than adding a compiler or generated runtime for search routing. Keeping Chromium out of the normal build is the main size/memory optimization; WebView2 shares the system runtime. The runtime still consumes memory while a page is open, and modern sites can be resource-heavy.
 
 A normal build passes a null browser-runtime folder to `CreateCoreWebView2EnvironmentWithOptions`, selecting the installed Evergreen Runtime. The `-Export` portable package copies a fixed runtime beside the app and the adapter uses it when present. A later installer should check for Evergreen and invoke Microsoft's bootstrapper if it is missing. The adapter keeps WebView2 limited to the content viewport; navigation controls and tabs remain native.
 
@@ -123,7 +123,7 @@ WebView2 does not provide general Chrome-extension support. The built-in ad and 
 - **Runtime:** Evergreen is the default. The app passes a null browser-runtime folder to WebView2, selecting the installed Evergreen Runtime; Microsoft recommends Evergreen for most apps because it updates automatically and is shared. A portable export made with `.\SearchWV.ps1 -Export` can include a fixed WebView2 runtime for PCs without Evergreen. A future installer should use the Evergreen bootstrapper or detect the missing runtime and offer its installation.
 - **UI:** Browser controls belong to the native host. WebView2 renders the webpage viewport only.
 - **Extensions:** Standard Chrome extensions are not a WebView2 feature. Search WV includes an opt-in, user-visible ad and tracker host filter implemented with WebView2 request interception. Do not advertise Chrome extension compatibility.
-- **Distribution:** The build script produces a development executable and an optional portable ZIP, not a signed installer. Before public distribution, sign the release to reduce SmartScreen warnings.
+- **Distribution:** The build script produces a development executable, an in-house per-user installer, an in-house updater, and an optional portable ZIP. Before public distribution, sign the release executables and installer to reduce SmartScreen warnings.
 
 ### Engine
 
@@ -150,7 +150,7 @@ WebView2/Blink is the only browser engine. There is no engine selector and no bu
 ### Build components
 
 - `src/app.c`: Win32 shell, tabs, settings and search-provider selection.
-- `src/goose/search.goose`: Goose search URL construction; `src/search_fallback.h` is the bundled C fallback.
+- `src/search_fallback.h`: bundled C search-provider URL construction.
 - `src/webview2_adapter.cpp`: WebView2 C++ COM adapter exposing a C ABI to `app.c`.
 - `src/accounts.cpp`, `src/swv_vault_ui.cpp`: Credential Manager vault UI.
 - `src/swv_downloads.cpp`: downloads panel, single aria2c RPC service (pause/resume/stop, speed limit), persisted history and WebView2 fallback entries.
@@ -158,22 +158,26 @@ WebView2/Blink is the only browser engine. There is no engine selector and no bu
 
 ## Build and portable export
 
-Build target: Windows 10/11 x64, Visual Studio 2022 C/C++ build tools and Desktop development with C++, Windows SDK, CMake 3.24+, WebView2 SDK and Evergreen WebView2 Runtime. The Goose compiler is optional: if it is missing or the Goose build fails, `SearchWV.ps1` uses the bundled C search-provider implementation.
+Build target: Windows 10/11 x64, Visual Studio 2022 C/C++ build tools and Desktop development with C++, Windows SDK, CMake 3.24+, WebView2 SDK and Evergreen WebView2 Runtime. Search routing uses the bundled C implementation; no separate language compiler or runtime is required.
 
-Close Search WV first. Run `.\SearchWV.ps1` from any directory:
+Run `.\SearchWV.ps1` from any directory. The script force-closes running Search WV app processes and their WebView children before rebuilding, so unsaved work may be lost. Run PowerShell as administrator if Windows denies termination:
 
 ```powershell
 .\SearchWV.ps1
-.\SearchWV.ps1 -WebView2SdkDir 'C:\path\to\microsoft.web.webview2\<version>' `
-  -GooseCompiler 'C:\path\to\goose.exe'
+.\SearchWV.ps1 -WebView2SdkDir 'C:\path\to\microsoft.web.webview2\<version>'
 ```
 
 What the master script does:
 
-- Default: deletes the entire `build` folder and performs a fresh clean build to `build\Release\Search WV.exe`, copies `aria2c.exe` beside it, then launches unless `-NoLaunch` is passed. It automatically locates Goose and the WebView2 SDK and downloads dependencies only when they are not already available.
+- Default: incrementally builds to `build\Release\Search WV.exe`, reusing the CMake tree and cached dependencies, then launches unless `-NoLaunch` is passed. Use `-Clean` for a fresh build. The script force-closes running Search WV app processes before building, so unsaved work may be lost.
+- The verified aria2 release and its source archive are cached under `%LOCALAPPDATA%\SearchWV-Cache` so clean builds do not download them again.
 - It fetches and SHA-256 verifies the official aria2 1.37.0 Windows x64 release when no `-Aria2Path` is supplied.
 - `-SkipRegistration` skips browser registration. By default it registers HTTP and HTTPS support for the current Windows user and preserves the default browser choice. Use the browser menu to open Windows Default apps.
-- `-Export` builds and creates `Search WV-portable.zip` (or `-ExportPath`), with a fixed WebView2 runtime (or `-WebView2RuntimeDir`), aria2c, its license notices and its source archive. Export skips registration and launch. The archive is large because the browser runtime is included.
+- `-Export` builds and creates `Search WV-portable.zip` (or `-ExportPath`), with a fixed WebView2 runtime (or `-WebView2RuntimeDir`), aria2c, the in-house installer/updater executables, license notices and its source archive. Export skips registration and launch. The archive is large because the browser runtime is included.
+- `-Installer -UpdateManifestUrl <https-url>` builds and starts the in-house per-user installer. It installs into `%LOCALAPPDATA%\Programs\Search WV`, adds a Start menu entry and Windows URL registration, and stores the update manifest URL.
+- `-Version <major.minor.patch>` controls release metadata used by the installer and updater. Release manifests use `{"version":"1.0.0","package_url":"https://.../Search-WV.zip","allowed_host":"updates.example.com","package_sha256":"64-character-hex","publisher_thumbprint":"40-character-sha1-thumbprint"}`.
+- `-CertificateThumbprint <thumbprint> [-TimestampUrl <https-url>]` Authenticode-signs Search WV, Setup and Updater with a local certificate/private key. Release builds intended for updates must be signed.
+- `-UpdateManifestOut <path> -UpdatePackageUrl <https-url>` writes the signed-package manifest for an export, including the package SHA-256.
 - `-Measure -Samples N [-Details]` runs only the memory meter described under Measuring the result. `-Samples` accepts 1 to 120 and defaults to 5.
 
 Requirements: Visual Studio 2022 C++ tools, Windows SDK and CMake 3.24+. The build uses `-G 'Visual Studio 17 2022' -A x64` with `build\swv-native` for CMake intermediates and `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`.
@@ -200,4 +204,4 @@ The search provider and other preferences persist in the current user's registry
 
 ## License
 
-Project code: MIT. Goose itself is separately licensed Apache-2.0; see its upstream repository for its license and attribution requirements. Bundled aria2 is distributed under its own license; portable exports include its notices and source archive.
+Project code: MIT. Bundled aria2 is distributed under its own license; portable exports include its notices and source archive.

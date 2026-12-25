@@ -12,6 +12,13 @@ static bool protected_now(const std::shared_ptr<Tab>& t){
         else it=t->transfers.erase(it);
     }
     if(!t->transfers.empty()||t->popup)return true;
+    if(!t->lastURL.empty()) {
+        std::wstring lower=t->lastURL;
+        std::transform(lower.begin(),lower.end(),lower.begin(),::towlower);
+        if(lower.find(L"login")!=std::wstring::npos||lower.find(L"signin")!=std::wstring::npos||
+           lower.find(L"checkout")!=std::wstring::npos||lower.find(L"purchase")!=std::wstring::npos)
+            return true;
+    }
     if(t->opener&&find_tab(t->opener))return true;
     for(auto& item:tabs)if(item.second->opener==t->id&&!item.second->closed)return true;
     return false;

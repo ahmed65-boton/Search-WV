@@ -11,11 +11,7 @@ void swvd_shutdown(void);
 #include <string.h>
 #include <wchar.h>
 #include <stdbool.h>
-#ifdef SWV_SEARCH_FALLBACK
 #include "search_fallback.h"
-#else
-#include "goose_search.h"
-#endif
 #include "resource.h"
 #include "ui.h"
 #include "swv_menu.h"
@@ -110,7 +106,6 @@ static LONG_PTR oldStyle;
 static int dragging=-1;
 static POINT dragStart;
 BOOL swv_private(void){return privateWindow;}
-static BOOL gooseReady=FALSE;
 
 static void tab_select(int index);
 static void tab_remove(int index);
@@ -525,6 +520,8 @@ static void layout(void) {
             hit[A_SWV_SCROLL]=
                 R(x+2*(swvButton+S(8)),S(564),swvButton,S(40));
         }
+
+        hit[A_UPDATE]=R(x,S(612),width,S(42));
         }
     }
 
@@ -768,6 +765,12 @@ static void paint_settings(HDC dc) {
     text(dc,R(x,S(611),w,S(24)),
         L"Restart Search WV to apply WebView2 performance changes.",
         bodyFont,c.muted,DT_LEFT);
+
+    rounded(dc,hit[A_UPDATE],hot==A_UPDATE?c.hover:c.card,c.border,12);
+    svg_draw(dc,SVG_RELOAD,x+S(15),S(623),S(20),c.accent);
+    text(dc,R(x+S(45),S(612),w-S(90),S(42)),
+        L"Check for updates",titleFont,c.text,DT_LEFT);
+    svg_draw(dc,SVG_FORWARD,x+w-S(35),S(623),S(20),c.muted);
 }
 
 static void paint_tabs(HDC dc) {
@@ -977,10 +980,6 @@ static void navigate(void) {
         }
     }
 
-    if(!gooseReady) {
-        goose_init(0,NULL);
-        gooseReady=TRUE;
-    }
     int64_t baseLength = 0;
     const uint8_t *base = qs_search_base(provider, &baseLength);
 
@@ -1353,6 +1352,27 @@ static void action(int a) {
         if(privateWindow){PostMessageW(window,SWV_NOTICE,2,0);break;}
         accounts_open(window,is_dark());
         break;
+
+    case A_UPDATE: {
+        wchar_t module[MAX_PATH]={0}, *slash=NULL;
+        GetModuleFileNameW(NULL,module,MAX_PATH);
+        slash=wcsrchr(module,L'\\'); if(slash)*slash=0;
+        wchar_t updater[MAX_PATH]; swprintf_s(updater,MAX_PATH,L"%ls\\Search WV Updater.exe",module);
+        DWORD updaterAttrs=GetFileAttributesW(updater);
+        if(updaterAttrs==INVALID_FILE_ATTRIBUTES||(updaterAttrs&FILE_ATTRIBUTE_DIRECTORY)){
+            swvp_dialog(window,L"The updater is available in installed builds. Export or rebuild with the installer targets.",L"Search WV",MB_OK|MB_ICONINFORMATION);
+            break;
+        }
+        wchar_t manifest[2048]={0};
+        HKEY key=NULL;
+        if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Search WV",0,KEY_READ,&key)==ERROR_SUCCESS){
+            DWORD n=sizeof(manifest);RegQueryValueExW(key,L"UpdateManifestUrl",NULL,NULL,(BYTE*)manifest,&n);RegCloseKey(key);
+        }
+        wchar_t args[4096];
+        swprintf_s(args,4096,L"--check --wait-pid %lu --manifest \"%ls\"",(unsigned long)GetCurrentProcessId(),manifest);
+        ShellExecuteW(window,L"open",updater,args,module,SW_SHOWNORMAL);
+        break;
+    }
 
     case A_BACK:
         if(settings){toggle_settings(FALSE);break;}
@@ -2194,7 +2214,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
     }
     swv_perf_init();
 
-    SetTimer(hwnd,SWV_ADAPTIVE_TIMER,5000,NULL);
+    SetTimer(hwnd,SWV_ADAPTIVE_TIMER,(swvMode&2)?2000:5000,NULL);
 
     if(restoreCount>0) {
         if(!view_create(hwnd,restoreURL[0]))
@@ -2309,7 +2329,6 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
     if(fieldBrush)DeleteObject(fieldBrush);
 
     svg_shutdown();
-    if(gooseReady)goose_exit();
     swvd_shutdown();
     CoUninitialize();
 

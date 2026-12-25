@@ -1,12 +1,21 @@
 param(
     [string]$Project=$PSScriptRoot,
     [string]$WebView2SdkDir=$env:WEBVIEW2_SDK_DIR,
-    [string]$GooseCompiler=$env:GOOSE_COMPILER,
     [string]$Aria2Path,
     [string]$WebView2RuntimeDir,
     [string]$ExportPath,
+    [string]$Version='0.1.0',
+    [string]$UpdateManifestUrl='',
+    [string]$UpdateManifestOut='',
+    [string]$UpdatePackageUrl='',
+    [string]$UpdateAllowedHost='',
+    [string]$CertificateThumbprint='',
+    [string]$UpdatePublisherThumbprint='',
+    [string]$TimestampUrl='',
+    [switch]$Installer,
     [switch]$Export,
     [switch]$NoLaunch,
+    [switch]$Clean,
     [switch]$SkipRegistration,
     [switch]$Measure,
     [ValidateRange(1,120)][int]$Samples=5,
@@ -97,12 +106,26 @@ if($Measure){
 $out=Join-Path $root 'build'
 if($Export){$NoLaunch=$true;$SkipRegistration=$true}
 
-# Search WV builds must be clean: purge all previous CMake, object, output,
-# portable-runtime, and third-party build data before resolving dependencies.
-if(Get-Process -Name 'Search WV','SearchWV' -ErrorAction SilentlyContinue){
-    throw 'Close Search WV windows before rebuilding. No sessions are force-closed.'
+# Stop only the Search WV application processes before touching build outputs.
+# This is intentionally forceful because a hung WebView can block replacement.
+$running=@(Get-Process -Name 'Search WV','SearchWV' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID })
+$taskkill=Join-Path $env:WINDIR 'System32\taskkill.exe'
+foreach($process in $running){
+    Write-Warning "Force-closing Search WV and its child processes (PID $($process.Id)); unsaved work may be lost."
+    $killOutput=& $taskkill /PID $process.Id /T /F 2>&1
+    $killCode=$LASTEXITCODE
+    if($killCode -ne 0){Write-Warning ($killOutput -join [Environment]::NewLine)}
 }
-if(Test-Path -LiteralPath $out){
+$deadline=[DateTime]::UtcNow.AddSeconds(5)
+do {
+    $remaining=@(Get-Process -Name 'Search WV','SearchWV' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID })
+    if(!$remaining.Count){break}
+    Start-Sleep -Milliseconds 200
+} while([DateTime]::UtcNow -lt $deadline)
+if($remaining.Count){throw "Could not close Search WV process(es): $($remaining.Id -join ', ')"}
+
+# Keep the CMake tree for fast incremental builds. Use -Clean for a fresh build.
+if($Clean -and (Test-Path -LiteralPath $out)){
     Write-Host "Cleaning build cache: $out" -ForegroundColor Yellow
     Remove-Item -LiteralPath $out -Recurse -Force
 }
@@ -120,11 +143,7 @@ function Invoke-SearchBuild {
     & $cmake @args
     if($LASTEXITCODE -ne 0){throw "CMake failed ($LASTEXITCODE). See the first error above."}
 }
-if($GooseCompiler -and !(Test-Path -LiteralPath $GooseCompiler -PathType Leaf)){$GooseCompiler=$null}
-if(!$GooseCompiler){
-    $GooseCompiler=@("$Project\goose\build\Release\goose.exe","$Project\goose\build\goose.exe","$Project\tools\goose.exe","D:\Programs\Applications\Desktop\ZLauncher\goose\build\Release\goose.exe",(Get-Command goose.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-}
-if(!$GooseCompiler){ $GooseCompiler=''; Write-Host 'Using bundled search provider code.' }
+Write-Host 'Using the bundled C search provider.'
 function Test-SearchSdk([string]$dir){
     return ($dir -and (Test-Path "$dir\build\native\include\WebView2.h") -and (Select-String -LiteralPath "$dir\build\native\include\WebView2.h" -Pattern "ICoreWebView2_19" -SimpleMatch -Quiet) -and (Test-Path "$dir\build\native\x64\WebView2LoaderStatic.lib"))
 }
@@ -151,46 +170,58 @@ if(!$WebView2SdkDir){
     }
 }
 if(!(Test-SearchSdk $WebView2SdkDir)){throw 'Missing WebView2 x64 SDK. Supply -WebView2SdkDir pointing to the package root.'}
-Write-Host "Goose $GooseCompiler / WebView2 $WebView2SdkDir"
+Write-Host "WebView2 $WebView2SdkDir"
 $ariaPackage=$null
+$cacheRoot=Join-Path $env:LOCALAPPDATA 'SearchWV-Cache'
+New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
 if($Aria2Path){$ariaPackage=Split-Path -Parent ([IO.Path]::GetFullPath($Aria2Path))}
 else{
-    $ariaPackage=Join-Path $out 'third_party\aria2-1.37.0-win-64bit-build1'
+    $ariaPackage=Join-Path $cacheRoot 'aria2-1.37.0-win-64bit-build1'
     $Aria2Path=Join-Path $ariaPackage 'aria2c.exe'
     if(!(Test-Path -LiteralPath $Aria2Path -PathType Leaf)){
-        New-Item -ItemType Directory -Force -Path $ariaPackage | Out-Null
-        $archive=Join-Path $out 'third_party\aria2-1.37.0-win-64bit-build1.zip'
-        Invoke-WebRequest -UseBasicParsing 'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip' -OutFile $archive
+        $archive=Join-Path $cacheRoot 'aria2-1.37.0-win-64bit-build1.zip'
+        if(!(Test-Path -LiteralPath $archive -PathType Leaf)){
+            Invoke-WebRequest -UseBasicParsing 'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip' -OutFile $archive
+        }
         $hash=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
         if($hash -ne '67D015301EEF0B612191212D564C5BB0A14B5B9C4796B76454276A4D28D9B288'){
             Remove-Item -LiteralPath $archive -Force
             throw 'The aria2 release archive did not match its published SHA-256.'
         }
-        Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $out 'third_party') -Force
-        $extracted=Join-Path $out 'third_party\aria2-1.37.0-win-64bit-build1'
-        if(!(Test-Path -LiteralPath (Join-Path $extracted 'aria2c.exe') -PathType Leaf)){
+        if(Test-Path -LiteralPath $ariaPackage){Remove-Item -LiteralPath $ariaPackage -Recurse -Force}
+        Expand-Archive -LiteralPath $archive -DestinationPath $cacheRoot -Force
+        if(!(Test-Path -LiteralPath $Aria2Path -PathType Leaf)){
             throw 'aria2c.exe was missing from the verified release archive.'
         }
-        $ariaPackage=$extracted
-        $Aria2Path=Join-Path $ariaPackage 'aria2c.exe'
     }
 }
 if(!(Test-Path -LiteralPath $Aria2Path -PathType Leaf)){throw "aria2c.exe not found: $Aria2Path"}
 $obj=Join-Path $out 'swv-native'
 $exe=Join-Path $out 'Release\Search WV.exe'
-function Build-SearchWVRelease([string]$Compiler){
-    $compilerArg=if($Compiler){"-DGOOSE_COMPILER:FILEPATH=$Compiler"}else{'-DGOOSE_COMPILER:STRING=OFF'}
-    Invoke-SearchBuild -S $root -B $obj -G 'Visual Studio 17 2022' -A x64 "-DWEBVIEW2_SDK_DIR:PATH=$WebView2SdkDir" $compilerArg "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY:PATH=$out" '-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded'
-    Invoke-SearchBuild --build $obj --config Release --target SearchWV --parallel 4
+function Build-SearchWVRelease{
+    Invoke-SearchBuild -S $root -B $obj -G 'Visual Studio 17 2022' -A x64 "-DWEBVIEW2_SDK_DIR:PATH=$WebView2SdkDir" "-DSWV_VERSION:STRING=$Version" "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY:PATH=$out" '-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded'
+    $parallel=[Math]::Max(2,[Environment]::ProcessorCount)
+    Invoke-SearchBuild --build $obj --config Release --target SearchWV SearchWV-Setup SearchWV-Updater --parallel $parallel
 }
-try{ Build-SearchWVRelease $GooseCompiler }
-catch{
-    if(!$GooseCompiler){throw}
-    Write-Warning 'Build failed. Retrying with the bundled C provider.'
-    Build-SearchWVRelease ''
-}
+Build-SearchWVRelease
 if(!(Test-Path -LiteralPath $exe -PathType Leaf)){throw "Missing $exe"}
 Copy-Item -LiteralPath $Aria2Path -Destination (Join-Path (Split-Path $exe) 'aria2c.exe') -Force
+$releaseDir=Split-Path $exe
+$setupExe=Join-Path $releaseDir 'Search WV Setup.exe'
+$updaterExe=Join-Path $releaseDir 'Search WV Updater.exe'
+if(!(Test-Path -LiteralPath $setupExe -PathType Leaf) -or !(Test-Path -LiteralPath $updaterExe -PathType Leaf)){throw 'Missing installer or updater executable.'}
+if($CertificateThumbprint){
+    $cert=@(Get-ChildItem Cert:\CurrentUser\My,Cert:\LocalMachine\My -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -replace '\s','' -eq ($CertificateThumbprint -replace '\s','') -and $_.HasPrivateKey }) | Select-Object -First 1
+    if(!$cert){throw 'The Authenticode certificate/private key was not found.'}
+    if(!$UpdatePublisherThumbprint){$UpdatePublisherThumbprint=$cert.Thumbprint}
+    foreach($signedFile in @($exe,$setupExe,$updaterExe)){
+        $sigArgs=@{FilePath=$signedFile;Certificate=$cert;HashAlgorithm='SHA256'}
+        if($TimestampUrl){$sigArgs.TimestampServer=$TimestampUrl}
+        $signature=Set-AuthenticodeSignature @sigArgs
+        if($signature.Status -ne 'Valid'){throw ('Authenticode signing failed for '+$signedFile+': '+$signature.StatusMessage)}
+    }
+    Write-Host 'Signed Search WV executables with Authenticode.' -ForegroundColor Green
+}
 Write-Host "Built $exe" -ForegroundColor Green
 if(!$SkipRegistration){
     function Set-SearchWVString([string]$Subkey,[string]$Name,[string]$Value){
@@ -233,6 +264,8 @@ if($Export){
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath $exe -Destination $stage
     Copy-Item -LiteralPath (Join-Path (Split-Path $exe) 'aria2c.exe') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path (Split-Path $exe) 'Search WV Setup.exe') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path (Split-Path $exe) 'Search WV Updater.exe') -Destination $stage
     $runtimeMarker=Join-Path $portableRoot '.webview-runtime-source'
     $runtimeTarget=Join-Path $stage 'WebView2Runtime'
     $runtimeReady=(Test-Path -LiteralPath (Join-Path $runtimeTarget 'msedgewebview2.exe')) -and
@@ -252,8 +285,7 @@ if($Export){
         Copy-Item -LiteralPath (Join-Path $ariaPackage 'LICENSE.OpenSSL') -Destination (Join-Path $stage 'aria2-LICENSE.OpenSSL.txt')
         Copy-Item -LiteralPath (Join-Path $ariaPackage 'AUTHORS') -Destination (Join-Path $stage 'aria2-AUTHORS.txt')
     }
-    $sourceArchive=Join-Path $out 'third_party\aria2-source-release-1.37.0.zip'
-    New-Item -ItemType Directory -Force -Path (Split-Path $sourceArchive) | Out-Null
+    $sourceArchive=Join-Path $cacheRoot 'aria2-source-release-1.37.0.zip'
     if(!(Test-Path -LiteralPath $sourceArchive)){
         Invoke-WebRequest -UseBasicParsing 'https://github.com/aria2/aria2/archive/refs/tags/release-1.37.0.zip' -OutFile $sourceArchive
     }
@@ -268,6 +300,27 @@ The aria2 source archive and license notices are included for redistribution com
     if(!$ExportPath){$ExportPath=Join-Path $root 'Search WV-portable.zip'}
     $ExportPath=[IO.Path]::GetFullPath($ExportPath)
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $ExportPath -CompressionLevel Optimal -Force
+    if($UpdateManifestOut){
+        if(!$UpdatePackageUrl){throw '-UpdatePackageUrl is required with -UpdateManifestOut.'}
+        $packageUri=[Uri]$UpdatePackageUrl
+        if($packageUri.Scheme -ne 'https'){throw 'Update package URLs must use HTTPS.'}
+        if(!$UpdateAllowedHost){$UpdateAllowedHost=$packageUri.Host}
+        if(!$UpdatePublisherThumbprint){throw '-UpdatePublisherThumbprint is required with -UpdateManifestOut.'}
+        $manifest=@{
+            version=$Version
+            package_url=$UpdatePackageUrl
+            allowed_host=$UpdateAllowedHost
+            package_sha256=(Get-FileHash -LiteralPath $ExportPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            publisher_thumbprint=($UpdatePublisherThumbprint -replace '\s','').ToLowerInvariant()
+        } | ConvertTo-Json -Compress
+        $UpdateManifestOut=[IO.Path]::GetFullPath($UpdateManifestOut)
+        [IO.File]::WriteAllText($UpdateManifestOut,$manifest,(New-Object Text.UTF8Encoding($false)))
+        Write-Host "Update manifest: $UpdateManifestOut" -ForegroundColor Green
+    }
     Write-Host "Portable ZIP: $ExportPath" -ForegroundColor Green
+}
+elseif($Installer){
+    $setupArgs=if($UpdateManifestUrl){'/manifest `"'+$UpdateManifestUrl+'`"'}else{''}
+    Start-Process -FilePath $setupExe -ArgumentList $setupArgs -WorkingDirectory $releaseDir
 }
 elseif(!$NoLaunch){Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe)}
