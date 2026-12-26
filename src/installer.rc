@@ -1,0 +1,20 @@
+#include <windows.h>
+#include "installer_resource.h"
+#include "resource.h"
+IDI_SEARCHWV ICON "assets/search_wv.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Search WV Setup"
+      VALUE "ProductName", "Search WV"
+      VALUE "ProductVersion", "0.1.0"
+    END
+  END
+END

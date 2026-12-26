@@ -1,0 +1,251 @@
+/* ===== Base / CSS basics ===== */
+		* {
+			box-sizing: border-box;
+		}
+
+		body {
+			margin: 0;
+			padding: 20px;
+			font-family: "Segoe UI", Arial, sans-serif;
+			font-size: 16px;
+			line-height: 1.5;
+			background-color: #1e1e1e;
+			color: #e6e6e6;
+		}
+
+		h1 { color: #ff6b6b; margin-top: 0; }
+		h2 { color: #ffa94d; border-bottom: 1px solid #444; padding-bottom: 4px; }
+		h3 { color: #ffd43b; margin-bottom: 8px; }
+		h4 { color: #69db7c; }
+		h5 { color: #74c0fc; }
+		h6 { color: #b197fc; }
+		p { color: #ffffff; }
+
+		a { color: #7dd3fc; }
+		a:hover { color: #ffffff; }
+
+		.page {
+			max-width: 1000px;
+			margin: 0 auto;
+		}
+
+		.note {
+			color: #b0b0b0;
+			font-size: 14px;
+		}
+
+		.section {
+			background-color: #2a2a2a;
+			border: 1px solid #444;
+			border-radius: 8px;
+			padding: 16px;
+			margin: 16px 0;
+		}
+
+		.row {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 12px;
+			margin: 10px 0;
+		}
+
+		.box {
+			width: 120px;
+			height: 70px;
+			border: 2px solid #888;
+			padding: 8px;
+			margin: 4px;
+			background-color: #3a3a3a;
+			color: #fff;
+		}
+
+		.box.inline-block {
+			display: inline-block;
+		}
+
+		.badge {
+			display: inline-block;
+			padding: 2px 8px;
+			border-radius: 999px;
+			font-size: 12px;
+			background-color: #444;
+			color: #fff;
+			margin-left: 6px;
+		}
+
+		.pass { color: #69db7c; font-weight: bold; }
+		.fail { color: #ff6b6b; font-weight: bold; }
+		.info { color: #74c0fc; }
+
+		/* ===== Selectors / cascade ===== */
+		#id-test { color: #7dd3fc; font-weight: bold; }
+		.class-test { color: #f0abfc; }
+		.parent .child { color: #fcd34d; }
+		.parent > .direct { text-decoration: underline; }
+
+		/* ===== Box model ===== */
+		.box-model-demo {
+			width: 220px;
+			padding: 16px;
+			border: 6px solid #74c0fc;
+			margin: 10px 0;
+			background-color: #1f3a5f;
+		}
+
+		/* ===== Positioning ===== */
+		.pos-container {
+			position: relative;
+			height: 100px;
+			background-color: #333;
+			border: 1px solid #666;
+			margin-top: 8px;
+		}
+		.pos-absolute {
+			position: absolute;
+			top: 10px;
+			right: 10px;
+			background-color: #b197fc;
+			color: #111;
+			padding: 4px 8px;
+			font-size: 13px;
+		}
+		.pos-relative {
+			position: relative;
+			left: 10px;
+			top: 6px;
+			display: inline-block;
+			background-color: #69db7c;
+			color: #111;
+			padding: 4px 8px;
+			font-size: 13px;
+		}
+
+		/* ===== Flexbox ===== */
+		.flex-demo {
+			display: flex;
+			gap: 8px;
+			justify-content: space-between;
+			align-items: center;
+			background-color: #333;
+			padding: 8px;
+			border: 1px solid #666;
+		}
+		.flex-demo .item {
+			background-color: #4c6ef5;
+			color: #fff;
+			padding: 10px;
+			text-align: center;
+			flex: 1;
+		}
+
+		/* ===== Text / font ===== */
+		.text-demo {
+			font-size: 18px;
+			font-weight: bold;
+			font-style: italic;
+			text-decoration: underline;
+			text-transform: uppercase;
+			letter-spacing: 1px;
+		}
+
+		/* ===== Table ===== */
+		table {
+			border-collapse: collapse;
+			width: 100%;
+			margin-top: 8px;
+		}
+		th, td {
+			border: 1px solid #666;
+			padding: 8px;
+			text-align: left;
+		}
+		th {
+			background-color: #3a3a3a;
+			color: #ffd43b;
+		}
+
+		/* ===== Forms / buttons ===== */
+		input[type="text"], select {
+			padding: 8px 10px;
+			font-size: 14px;
+			font-family: "Segoe UI", Arial, sans-serif;
+			color: #fff;
+			background-color: #1a1a1a;
+			border: 1px solid #666;
+			border-radius: 4px;
+		}
+		button {
+			padding: 8px 14px;
+			font-size: 14px;
+			font-family: "Segoe UI", Arial, sans-serif;
+			color: #111;
+			background-color: #7dd3fc;
+			border: none;
+			border-radius: 4px;
+			cursor: pointer;
+			margin: 4px 4px 4px 0;
+		}
+		button:hover {
+			background-color: #a5e4ff;
+		}
+		button.secondary {
+			background-color: #888;
+			color: #fff;
+		}
+		button.secondary:hover {
+			background-color: #aaa;
+		}
+
+		#js-log {
+			background-color: #111;
+			border: 1px solid #555;
+			border-radius: 4px;
+			padding: 12px;
+			min-height: 120px;
+			max-height: 260px;
+			overflow: auto;
+			font-family: Consolas, "Courier New", monospace;
+			font-size: 13px;
+			white-space: pre-wrap;
+			margin-top: 10px;
+		}
+
+		.console-rpg-row {
+			margin-top: 10px;
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 10px;
+		}
+		#rpg-cmd {
+			width: 280px;
+			max-width: 70vw;
+		}
+		#test-image {
+			border: 1px solid #666;
+			border-radius: 4px;
+			background-color: #111;
+			max-width: 100%;
+			height: auto;
+		}
+
+		.footer {
+			margin-top: 24px;
+			padding-top: 12px;
+			border-top: 1px solid #444;
+			color: #999;
+			font-size: 13px;
+		}
+
+		/* ===== Simple visual tests ===== */
+		.color-swatch {
+			display: inline-block;
+			width: 70px;
+			height: 28px;
+			line-height: 28px;
+			text-align: center;
+			font-size: 12px;
+			color: #111;
+			margin: 2px;
+			border: 1px solid #555;
+		}

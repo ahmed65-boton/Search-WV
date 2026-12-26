@@ -1,0 +1,9 @@
+Search WV GNU General Public License Notice
+
+Search WV is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License version 3 (GPLv3), as published by the Free Software Foundation. Search WV is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See https://www.gnu.org/licenses/gpl-3.0.txt for the complete GPLv3 text.
+
+Third-party components have their own licenses. Microsoft WebView2 Runtime is governed by Microsoft's terms and is not included in the Search WV source code. aria2 is distributed separately under GNU GPL v2 or, at your option, any later version, subject to its own notices and upstream license terms.
+
+Terms of use:
+
+You are responsible for complying with the terms of websites you visit and for backing up your own data. Installation does not change the Windows default browser unless you select protocol registration; Windows may still require you to choose the default browser in Windows Settings.

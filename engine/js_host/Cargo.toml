@@ -1,0 +1,17 @@
+[package]
+name = "swv_js_host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "swv_js_host"
+crate-type = ["staticlib"]
+
+[dependencies]
+mozjs = { path = "../third_party/crate-src/repo/mozjs" }
+
+[profile.release]
+opt-level = 2
+debug = false
+panic = "unwind"

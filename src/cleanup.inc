@@ -12,13 +12,7 @@ extern "C" void view_maintenance(void){
     }
     session.clear();
     if(left||clearFailed)swvp_dialog(parent,
-        L"Could not finish clearing all temporary files or browsing data. Close other Search WV windows and check the session folder.",
+        L"Could not finish clearing all temporary files. Close other Search WV windows and check the session folder.",
         L"Search WV",MB_ICONWARNING);
     PostMessageW(parent,SWV_CLOSED,0,0);
-}
-static BOOL CALLBACK other_normal(HWND hwnd,LPARAM param){
-    if(hwnd!=parent&&GetPropW(hwnd,L"SearchWV.Normal.Active")){
-        *reinterpret_cast<bool*>(param)=true;return FALSE;
-    }
-    return TRUE;
 }

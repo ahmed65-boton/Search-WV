@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Browser Engine Test Suite</title>
+	<link rel="stylesheet" href="Styles.css">
+</head>
+<body>
+	<div class="page">
+		<h1>Browser Engine Test Suite</h1>
+		<p>This page tests a custom browser engine (custom HTML/CSS + SpiderMonkey JS). Open DevTools/console to see detailed logs.</p>
+		<p class="note">Tip: Run the JS tests below, then play the console RPG to exercise input, events, state, and console output.</p>
+
+		<!-- ==================== HTML TESTS ==================== -->
+		<div class="section">
+			<h2>1. HTML Elements</h2>
+
+			<h3>Headings (h1-h6) <span class="badge">rendering</span></h3>
+			<h1>Heading 1 (red)</h1>
+			<h2>Heading 2 (orange)</h2>
+			<h3>Heading 3 (yellow)</h3>
+			<h4>Heading 4 (green)</h4>
+			<h5>Heading 5 (blue)</h5>
+			<h6>Heading 6 (purple)</h6>
+
+			<h3>Text &amp; inline elements</h3>
+			<p>This is a paragraph with <strong>bold</strong>, <em>italic</em>, <u>underline</u>, <code>inline code</code>, and a <a href="https://example.com" target="_blank">link</a>.</p>
+			<p>Escaped entities: &amp; &lt; &gt; &quot; &apos;</p>
+
+			<h3>Lists</h3>
+			<div class="row">
+				<div>
+					<strong>Unordered</strong>
+					<ul>
+						<li>Apple</li>
+						<li>Banana</li>
+						<li>Cherry</li>
+					</ul>
+				</div>
+				<div>
+					<strong>Ordered</strong>
+					<ol>
+						<li>First</li>
+						<li>Second</li>
+						<li>Third</li>
+					</ol>
+				</div>
+			</div>
+
+			<h3>Table</h3>
+			<table>
+				<thead>
+					<tr>
+						<th>Feature</th>
+						<th>Expected</th>
+						<th>Status</th>
+					</tr>
+				</thead>
+				<tbody>
+					<tr>
+						<td>Table layout</td>
+						<td>Bordered rows/cols</td>
+						<td class="info">Visual check</td>
+					</tr>
+					<tr>
+						<td>Text styling</td>
+						<td>Readable colors</td>
+						<td class="info">Visual check</td>
+					</tr>
+				</tbody>
+			</table>
+
+			<h3>Form controls</h3>
+			<div class="row">
+				<label>Text: <input id="html-text-input" type="text" value="hello"></label>
+				<label>Select:
+					<select id="html-select">
+						<option value="one">One</option>
+						<option value="two">Two</option>
+						<option value="three">Three</option>
+					</select>
+				</label>
+				<label><input id="html-check" type="checkbox" checked> Checkbox</label>
+			</div>
+			<button id="html-form-read" type="button">Read form values (logs)</button>
+			<span id="html-form-out" class="note"></span>
+
+			<h3>Image (local file)</h3>
+			<p class="note">If image loading is supported, your local image appears below.</p>
+			<img src="file:///C:/Users/chint/Pictures/Zakariya%20Passport%20Application.jpeg" alt="Local test image" width="320">
+		</div>
+
+		<!-- ==================== CSS TESTS ==================== -->
+		<div class="section">
+			<h2>2. CSS Tests</h2>
+
+			<h3>Colors</h3>
+			<div>
+				<span class="color-swatch" style="background:#ff6b6b;">red</span>
+				<span class="color-swatch" style="background:#ffa94d;">orange</span>
+				<span class="color-swatch" style="background:#ffd43b;">yellow</span>
+				<span class="color-swatch" style="background:#69db7c;">green</span>
+				<span class="color-swatch" style="background:#74c0fc;">blue</span>
+				<span class="color-swatch" style="background:#b197fc;">purple</span>
+				<span class="color-swatch" style="background:#ffffff;">white</span>
+			</div>
+
+			<h3>Selectors / cascade</h3>
+			<p id="id-test">#id selector (blue/bold)</p>
+			<p class="class-test">.class selector (pink)</p>
+			<div class="parent">
+				<p class="child">Descendant selector (.parent .child) (gold)</p>
+				<p class="child direct">Direct child selector (.parent &gt; .direct) (gold + underline)</p>
+			</div>
+
+			<h3>Box model</h3>
+			<div class="box-model-demo">Padding 16px, border 6px, margin 10px, width 220px.</div>
+
+			<h3>Display / inline-block</h3>
+			<div>
+				<div class="box inline-block">Box A</div>
+				<div class="box inline-block">Box B</div>
+				<div class="box inline-block">Box C</div>
+			</div>
+
+			<h3>Positioning (relative container, absolute badge)</h3>
+			<div class="pos-container">
+				<span class="pos-relative">relative</span>
+				<span class="pos-absolute">absolute top-right</span>
+			</div>
+
+			<h3>Flexbox</h3>
+			<div class="flex-demo">
+				<div class="item">flex 1</div>
+				<div class="item">flex 2</div>
+				<div class="item">flex 3</div>
+			</div>
+
+			<h3>Text styles</h3>
+			<p class="text-demo">bold italic underline uppercase spaced</p>
+
+			<h3>Hover</h3>
+			<p>Hover over <a href="#">this link</a> or the buttons to test :hover styles.</p>
+		</div>
+
+		<!-- ==================== JS TESTS ==================== -->
+		<div class="section">
+			<h2>3. JavaScript Engine Tests (SpiderMonkey)</h2>
+			<p class="note">Click to run tests. Results appear below and in the browser console.</p>
+			<div>
+				<button id="run-all" type="button">Run all JS tests</button>
+				<button id="run-dom" type="button" class="secondary">DOM test</button>
+				<button id="run-events" type="button" class="secondary">Event test</button>
+				<button id="run-timer" type="button" class="secondary">Timer test</button>
+				<button id="clear-log" type="button" class="secondary">Clear log</button>
+			</div>
+			<div id="js-log" aria-live="polite"></div>
+		</div>
+
+		<!-- ==================== CONSOLE RPG TEST ==================== -->
+		<div class="section">
+			<h2>4. Console TUI RPG (interactive JS test)</h2>
+			<p>Tests: console output, input handling, button/keyboard events, state, randomness, strings, control flow. The game is played in the <strong>console</strong> (F12).</p>
+			<div class="console-rpg-row">
+				<input id="rpg-cmd" type="text" placeholder="Type RPG command..." autocomplete="off">
+				<button id="rpg-btn" type="button">Start RPG</button>
+				<img id="test-image" src="file:///C:/Users/chint/Pictures/Zakariya%20Passport%20Application.jpeg" alt="Local test image" width="220">
+			</div>
+			<p class="note">Commands: help, status, attack, heal, run, name &lt;name&gt;, restart</p>
+		</div>
+
+		<div class="footer">
+			<p>Browser Engine Test Suite &mdash; single-file page for manual engine validation.</p>
+		</div>
+	</div>
+	<script src="app.js"></script>
+</body>
+</html>
+

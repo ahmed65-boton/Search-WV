@@ -116,6 +116,38 @@ static const SvgStroke shape_plus[] = {
     { points_plus_0, 2 },
     { points_plus_1, 2 },
 };
+static const float points_shield_0[] = { 12, 3, 19, 6, 19, 12, 16, 18, 12, 21, 8, 18, 5, 12, 5, 6, 12, 3 };
+static const float points_shield_1[] = { 9, 12, 11.5, 14.5, 15.5, 9.5 };
+static const SvgStroke shape_shield[] = {
+    { points_shield_0, 9 },
+    { points_shield_1, 3 },
+};
+static const float points_trash_0[] = { 4, 7, 20, 7 };
+static const float points_trash_1[] = { 9, 7, 9, 4, 15, 4, 15, 7 };
+static const float points_trash_2[] = { 6, 7, 6, 20, 18, 20, 18, 7 };
+static const float points_trash_3[] = { 10, 11, 10, 17 };
+static const float points_trash_4[] = { 14, 11, 14, 17 };
+static const SvgStroke shape_trash[] = {
+    { points_trash_0, 2 },
+    { points_trash_1, 4 },
+    { points_trash_2, 4 },
+    { points_trash_3, 2 },
+    { points_trash_4, 2 },
+};
+static const float points_info_0[] = { 12, 3, 16.5, 4.8, 19.5, 7.8, 21, 12, 19.5, 16.2, 16.5, 19.2, 12, 21, 7.5, 19.2, 4.5, 16.2, 3, 12, 4.5, 7.8, 7.5, 4.8, 12, 3 };
+static const float points_info_1[] = { 12, 11, 12, 17 };
+static const float points_info_2[] = { 12, 7, 12, 7.5 };
+static const SvgStroke shape_info[] = {
+    { points_info_0, 13 },
+    { points_info_1, 2 },
+    { points_info_2, 2 },
+};
+static const float points_clock_0[] = { 12, 3, 16.5, 4.8, 19.5, 7.8, 21, 12, 19.5, 16.2, 16.5, 19.2, 12, 21, 7.5, 19.2, 4.5, 16.2, 3, 12, 4.5, 7.8, 7.5, 4.8, 12, 3 };
+static const float points_clock_1[] = { 12, 7, 12, 12, 16, 14 };
+static const SvgStroke shape_clock[] = {
+    { points_clock_0, 13 },
+    { points_clock_1, 3 },
+};
 static const SvgIcon svgIcons[] = {
     { shape_back, 2 },
     { shape_forward, 2 },
@@ -134,4 +166,8 @@ static const SvgIcon svgIcons[] = {
     { shape_light, 9 },
     { shape_dark, 1 },
     { shape_plus, 2 },
+    { shape_shield, 2 },
+    { shape_trash, 5 },
+    { shape_info, 3 },
+    { shape_clock, 2 },
 };

@@ -77,7 +77,7 @@ static ComPtr<ICoreWebView2Controller> spare;
 
 extern "C" void view_tuning(const DWORD* p,BOOL experiments) {
     startup=p[P_START];
-    idleMode=p[P_IDLE]?1:0;
+    idleMode=p[P_IDLE]>2?2:p[P_IDLE];
     keepCount=p[P_KEEP]==2?3:p[P_KEEP];
     lowMemory=p[P_MEMORY]!=0;
     swvGaming=(swv_mode_flags()&2)!=0;
@@ -104,6 +104,7 @@ static int active=1;
 static int theme=0;
 static double zoomFactor=1.0;
 static bool closing=false;
+static int pendingClearKind=0;
 static std::shared_ptr<Tab> current();
 
 static void save_session();
@@ -509,7 +510,9 @@ static void update_source(const std::shared_ptr<Tab> &tab) {
     }
 }
 
-static void save_session() {
+static ULONGLONG sessionWriteAt=0;
+
+static void save_session_now() {
     if(swv_private()||closing)return;
 
     std::wstring data;
@@ -551,6 +554,20 @@ static void save_session() {
             DWORD((data.size()+1)*sizeof(wchar_t)));
 
     RegCloseKey(key);
+    sessionWriteAt=0;
+}
+
+static void save_session() {
+    if(swv_private()||closing)return;
+    ULONGLONG now=GetTickCount64();
+    if(sessionWriteAt&&now<sessionWriteAt)return;
+    sessionWriteAt=now+750;
+}
+
+static void flush_session_if_due() {
+    if(!sessionWriteAt)return;
+    if(GetTickCount64()<sessionWriteAt)return;
+    save_session_now();
 }
 
 extern "C" int view_session_load(wchar_t *buffer,int capacity) {
@@ -685,47 +702,97 @@ static ULONGLONG background_delay() {
     if(!swvAdaptive)return 0;
     if(swvGaming)return 2000;
     if(swvConserve)return 5000;
-    return idleMode==1 && lowMemory ? 15000 : 30000;
+    return lowMemory ? 15000 : 30000;
+}
+
+static bool tab_playing_audio(const std::shared_ptr<Tab>& tab) {
+    ComPtr<ICoreWebView2_8> guardAudio;
+    BOOL playingNow=FALSE;
+    if(FAILED(tab->web.As(&guardAudio))||
+       FAILED(guardAudio->get_IsDocumentPlayingAudio(&playingNow))||
+       playingNow)
+        return true;
+    return false;
+}
+
+static bool keep_recent_tab(const std::shared_ptr<Tab>& tab) {
+    if(!keepCount||swvConserve)return false;
+    DWORD newer=0;
+    for(const auto& item:tabs){
+        const auto& other=item.second;
+        if(other->id!=active&&other->web&&other->lastUse>tab->lastUse)++newer;
+    }
+    return newer<keepCount;
+}
+
+static bool background_wait(const std::shared_ptr<Tab>& tab) {
+    if(!swvAdaptive)return false;
+    ULONGLONG now=GetTickCount64();
+    if(!tab->perfHidden)tab->perfHidden=now;
+    return now-tab->perfHidden<background_delay();
+}
+
+// Recycle closes the WebView2 controller without asking it to suspend.
+// The URL is kept in pending so selecting the tab reloads it.
+static bool park_tab(const std::shared_ptr<Tab> &tab) {
+    if(!tab||!tab->web||tab->closed||tab->parked||tab->showing||
+       tab->id==active||tab->starting||tab->suspending||
+       tab->needsProfile||tab->popup||closing)
+        return false;
+    if(!tab->transfers.empty()||protected_now(tab))return false;
+
+    std::wstring url=tab->lastURL;
+    if(!library_ui::page(url)){
+        LPWSTR source=nullptr;
+        if(SUCCEEDED(tab->web->get_Source(&source))&&source){
+            std::wstring candidate=source;
+            CoTaskMemFree(source);
+            if(library_ui::page(candidate))url=candidate;
+        }
+    }
+    if(!library_ui::page(url))return false;
+    if(tab_playing_audio(tab))return false;
+
+    tab->pending=url;
+    tab->lastURL=url;
+    if(tab->find)tab->find->Stop();
+    tab->find.Reset();
+    tab->findWired=false;
+    if(tab->controller)tab->controller->Close();
+    tab->controller.Reset();
+    tab->web.Reset();
+    tab->sleeping=false;
+    tab->suspending=false;
+    tab->ready=false;
+    tab->showing=false;
+    tab->parked=true;
+    tab->perfHidden=0;
+    tab->perfRetry=0;
+    return true;
+}
+
+static bool recycle_tab(const std::shared_ptr<Tab> &tab) {
+    if(!tab||!tab->web||tab->closed||tab->parked||tab->showing||
+       tab->id==active||tab->suspending||!tab->ready||
+       tab->needsProfile||tab->popup||closing)
+        return false;
+    if(protected_now(tab)||background_wait(tab))return false;
+    if(keep_recent_tab(tab))return false;
+    return park_tab(tab);
 }
 
 static void suspend_tab(const std::shared_ptr<Tab> &tab) {
 
-    if(!tab||!tab->web||tab->closed||
+    if(idleMode!=1||!tab||!tab->web||tab->closed||
        tab->showing||tab->sleeping||
        tab->suspending||protected_now(tab)||
        tab->needsProfile||tab->popup||
        !tab->ready||closing)
         return;
 
-    if(swvAdaptive) {
-        ULONGLONG now=GetTickCount64();
-
-        if(!tab->perfHidden)
-            tab->perfHidden=now;
-
-        if(now-tab->perfHidden<
-           background_delay())
-            return;
-    }
-
-    {
-        ComPtr<ICoreWebView2_8> guardAudio;
-        BOOL playingNow=FALSE;
-
-        if(FAILED(tab->web.As(&guardAudio))||
-           FAILED(guardAudio->get_IsDocumentPlayingAudio(&playingNow))||
-           playingNow)
-            return;
-    }
-    if(!idleMode)return;
-    if(keepCount&&!swvConserve){
-        DWORD newer=0;
-        for(const auto& item:tabs){
-            const auto& other=item.second;
-            if(other->id!=active&&other->web&&other->lastUse>tab->lastUse)++newer;
-        }
-        if(newer<keepCount)return;
-    }
+    if(background_wait(tab))return;
+    if(tab_playing_audio(tab))return;
+    if(keep_recent_tab(tab))return;
     ComPtr<ICoreWebView2_3> v3;
     if(FAILED(tab->web.As(&v3)))return;
     std::weak_ptr<Tab> weak=tab;
@@ -750,6 +817,8 @@ static void suspend_tab(const std::shared_ptr<Tab> &tab) {
 }
 
 static bool windowActive=true;
+static BOOL lastVisible=FALSE;
+static BOOL boundsDirty=FALSE;
 static void memory_target(const std::shared_ptr<Tab>& t,bool show) {
     if(!t||!t->web||closing)return;
     ComPtr<ICoreWebView2_19> control;
@@ -798,7 +867,8 @@ static void refresh_visibility() {
             t->controller->put_IsVisible(FALSE);
             t->showing=false;
 
-            suspend_tab(t);
+            if(idleMode==2)recycle_tab(t);
+            else suspend_tab(t);
         }
     }
 }
@@ -1160,6 +1230,12 @@ static void start_tab(const std::shared_ptr<Tab> &tab) {
 
                 tab->starting=false;
                 if(tab->closed||closing) {
+                    if(tab->needsProfile && pendingClearKind) {
+                        int kind=pendingClearKind;
+                        pendingClearKind=0;
+                        tab->needsProfile=false;
+                        PostMessageW(parent,SWV_DATA_DONE,kind,0);
+                    }
                     if(created)created->Close();
 
                     complete_popup(tab,false);
@@ -1167,6 +1243,12 @@ static void start_tab(const std::shared_ptr<Tab> &tab) {
                 }
 
                 if(FAILED(hr)||!created) {
+                    if(tab->needsProfile && pendingClearKind) {
+                        int kind=pendingClearKind;
+                        pendingClearKind=0;
+                        tab->needsProfile=false;
+                        PostMessageW(parent,SWV_DATA_DONE,kind,0);
+                    }
                     PostMessageW(parent,SWV_ERROR,0,0);
                     complete_popup(tab,false);
                     browser_tab_title(tab->id,L"Unable to load tab");
@@ -1213,8 +1295,16 @@ static void start_tab(const std::shared_ptr<Tab> &tab) {
                 if(tab->showing && tab->focusFrom && GetFocus()==tab->focusFrom &&
                    GetForegroundWindow()==parent)view_focus();
                 tab->focusFrom=nullptr;
-                if(tab->needsProfile && IsWindow(tab->list) && IsWindow(tab->status))
-                    view_list_sites(tab->list,tab->status);
+                if(tab->needsProfile) {
+                    tab->needsProfile=false;
+                    if(IsWindow(tab->list) && IsWindow(tab->status))
+                        view_list_sites(tab->list,tab->status);
+                    else if(pendingClearKind) {
+                        int kind=pendingClearKind;
+                        pendingClearKind=0;
+                        view_clear_saved_data(kind,nullptr,nullptr);
+                    }
+                }
                 tab->needsProfile=false;
                 return S_OK;
             };
@@ -1409,8 +1499,9 @@ extern "C" void view_close_tab(int id) {
 }
 
 extern "C" void view_resize(RECT r) {
-    if(EqualRect(&r,&bounds))return;
+    if(EqualRect(&r,&bounds)){boundsDirty=FALSE;return;}
     bounds=r;
+    boundsDirty=TRUE;
 
     auto t=current();
 
@@ -1419,8 +1510,9 @@ extern "C" void view_resize(RECT r) {
 }
 
 extern "C" void view_visible(BOOL value) {
-    if(value==visible)return;
+    if(value==visible&&lastVisible==value)return;
     visible=value;
+    lastVisible=value;
     refresh_visibility();
 }
 
@@ -1543,6 +1635,8 @@ extern "C" BOOL view_choose_folder(
 extern "C" void view_finish_close(void) {
     if(finished)return;
 
+    flush_session_if_due();
+    if(sessionWriteAt&&swv_private()==false)save_session_now();
     finished=true;
 
     KillTimer(parent,SWV_CLOSE_TIMER);
@@ -1570,48 +1664,14 @@ extern "C" void view_close(void) {
 
     closing=true;
 
-    auto profile=sessionProfile;
-
+    // Browsing data is no longer cleared automatically on exit. Cache,
+    // browsing history and download history are cleared from Settings > Privacy & data.
     for(auto &entry:tabs) {
         auto t=entry.second;
-
-        if(!profile)profile=get_profile(t);
-
         if(t->controller)t->controller->put_IsVisible(FALSE);
     }
 
     RemovePropW(parent,L"SearchWV.Normal.Active");
-    bool other=false;EnumWindows(other_normal,(LPARAM)&other);
-    if(swv_private()||other){view_finish_close();return;}
-    ComPtr<ICoreWebView2Profile2> profile2;
-
-    if(profile && SUCCEEDED(profile.As(&profile2))) {
-
-        // Clear disposable browsing data without removing passwords,
-        // account cookies, or the site storage required for sign-ins.
-        auto kinds=static_cast<COREWEBVIEW2_BROWSING_DATA_KINDS>(
-            COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE |
-            COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY |
-            COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY
-        );
-
-        if(!SetTimer(parent,SWV_CLOSE_TIMER,5000,nullptr)){view_timeout();return;}
-
-        HRESULT hr=profile2->ClearBrowsingData(
-            kinds,
-
-            Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>(
-                [](HRESULT result)->HRESULT {
-                    if(finished)return S_OK;
-                    clearFailed=FAILED(result);
-                    PostMessageW(parent,SWV_FINALIZE,0,0);
-                    return S_OK;
-                }).Get());
-
-        if(SUCCEEDED(hr))return;
-    }
-
-    if(env)clearFailed=true;
     view_finish_close();
 }
 static std::shared_ptr<Tab> ready_tab() {
@@ -1760,41 +1820,70 @@ extern "C" void view_clear_saved_data(
     auto tab=ready_tab();
     auto profile=sessionProfile?sessionProfile:get_profile(tab);
     if(!profile) {
-        status_text(status,L"Click Refresh to load the profile, then try again.");
+        auto activeTab=current();
+        if(activeTab && !closing && !list) {
+            // The profile is only reachable through a WebView2 controller.
+            // Start the environment on demand and finish the clear on attach.
+            activeTab->list=nullptr;
+            activeTab->status=nullptr;
+            activeTab->needsProfile=true;
+            pendingClearKind=kind;
+            if(!request_engine(activeTab)) {
+                activeTab->needsProfile=false;
+                pendingClearKind=0;
+                PostMessageW(parent,SWV_DATA_DONE,kind,0);
+            }
+            return;
+        }
+        if(list) status_text(status,L"Click Refresh to load the profile, then try again.");
+        else PostMessageW(parent,SWV_DATA_DONE,kind,0);
         return;
     }
 
     ComPtr<ICoreWebView2Profile2> v2;
 
     if(FAILED(profile.As(&v2))) {
-        status_text(status,L"This runtime does not support data management.");
+        if(list) status_text(status,L"This runtime does not support data management.");
+        else PostMessageW(parent,SWV_DATA_DONE,kind,0);
         return;
     }
 
     COREWEBVIEW2_BROWSING_DATA_KINDS flags=
-        kind==1
+        kind==SWV_CLEAR_PASSWORDS
         ? COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE
+        : kind==SWV_CLEAR_CACHE
+        ? COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE
+        : kind==SWV_CLEAR_HISTORY
+        ? COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY
+        : kind==SWV_CLEAR_DOWNLOAD_HISTORY
+        ? COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY
         : COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE;
 
-    status_text(status,L"Clearing selected data...");
+    if(list) status_text(status,L"Clearing selected data...");
 
     HRESULT result=v2->ClearBrowsingData(flags,
 
         Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>(
             [kind,list,status](HRESULT hr)->HRESULT {
 
-                status_text(status,SUCCEEDED(hr)?
+                BOOL ok=SUCCEEDED(hr);
+                if(list) status_text(status,ok?
                     L"Selected data cleared.":
                     L"Unable to clear selected data.");
 
-                if(kind==2 && SUCCEEDED(hr) && IsWindow(list))
+                if(kind==SWV_CLEAR_SITES && ok && IsWindow(list))
                     view_list_sites(list,status);
+
+                if(!list)
+                    PostMessageW(parent,SWV_DATA_DONE,kind,ok?1:0);
 
                 return S_OK;
             }).Get());
 
-    if(FAILED(result))
-        status_text(status,L"Unable to begin data cleanup.");
+    if(FAILED(result)) {
+        if(list) status_text(status,L"Unable to begin data cleanup.");
+        else PostMessageW(parent,SWV_DATA_DONE,kind,0);
+    }
 }
 
 
@@ -1866,6 +1955,7 @@ static bool battery=false;
 
 static DWORD available=0;
 static DWORD total=0;
+static ULONGLONG lastSystemSample=0;
 
 static wchar_t status[256]=L"";
 static wchar_t stats[256]=L"";
@@ -1926,6 +2016,10 @@ static BOOL CALLBACK detect_game(HWND w,LPARAM data) {
 }
 
 static void sample_system() {
+    ULONGLONG now=GetTickCount64();
+    if(lastSystemSample&&now-lastSystemSample<15000)return;
+    lastSystemSample=now;
+
     MEMORYSTATUSEX memory={};
     memory.dwLength=sizeof(memory);
 
@@ -1950,7 +2044,7 @@ static void sample_system() {
 
     minecraft=false;
 
-    if(swvAdaptive)
+    if(swvAdaptive&&swvGaming)
         EnumWindows(
             detect_game,
             reinterpret_cast<LPARAM>(&minecraft)
@@ -2084,11 +2178,12 @@ extern "C" void swv_perf_init(void) {
     swvAdaptive=value!=0;
 
     swv_adaptive::sample_system();
-    swv_adaptive::sample_browser();
 }
 
 extern "C" void swv_perf_poll(BOOL dashboard) {
     if(closing)return;
+
+    flush_session_if_due();
 
     bool previous=swvConserve;
 
@@ -2107,7 +2202,7 @@ extern "C" void swv_perf_poll(BOOL dashboard) {
         if(!t||t->closed)continue;
 
 
-        if(previous!=swvConserve&&!t->sleeping&&!t->suspending)
+        if(previous!=swvConserve&&!t->sleeping&&!t->suspending&&!t->parked)
             memory_target(t,t->showing);
         if(!t->web||t->parked||t->showing)
             continue;
@@ -2115,27 +2210,15 @@ extern "C" void swv_perf_poll(BOOL dashboard) {
         if(t->id==active&&visible)
             continue;
 
-        if(swvGaming&&t->web&&!t->starting&&!t->popup&&!t->needsProfile&&
-           t->transfers.empty()&&!protected_now(t)&&t->perfHidden&&
-           now-t->perfHidden>=2000) {
-            if(t->lastURL.empty())t->pending=t->pending;
-            else t->pending=t->lastURL;
-            if(t->find)t->find->Stop();
-            t->find.Reset();
-            t->findWired=false;
-            if(t->controller)t->controller->Close();
-            t->controller.Reset();
-            t->web.Reset();
-            t->sleeping=false;
-            t->suspending=false;
-            t->ready=false;
-            t->parked=true;
+        if(idleMode==2) {
+            recycle_tab(t);
             continue;
         }
 
-        if(!idleMode||
+        if(idleMode!=1||
            t->sleeping||
            t->suspending||
+           t->perfRetry&&now<t->perfRetry||
            !t->ready||
            protected_now(t)||
            t->popup||
@@ -2145,10 +2228,7 @@ extern "C" void swv_perf_poll(BOOL dashboard) {
         if(!t->perfHidden)
             t->perfHidden=now;
 
-        ULONGLONG delay=background_delay();
-
-
-        if(now-t->perfHidden<delay)
+        if(now-t->perfHidden<background_delay())
             continue;
 
         if(now<t->perfRetry)
@@ -2165,6 +2245,7 @@ extern "C" void swv_perf_poll(BOOL dashboard) {
 
 extern "C" void swv_perf_toggle(void) {
     swvAdaptive=!swvAdaptive;
+    swv_adaptive::lastSystemSample=0;
     if(swv_private()){swv_perf_poll(TRUE);return;}
 
     DWORD value=swvAdaptive?1:0;

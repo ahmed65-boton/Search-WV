@@ -1,0 +1,6 @@
+build/
+rust-target/
+*.log
+swv-demo-log.txt
+.vs/
+out/

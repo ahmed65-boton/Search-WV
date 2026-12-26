@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SearchWV Interactive Test Page</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">S</span><b>SearchWV Engine</b></div>
+    <nav aria-label="Demo navigation">
+      <a href="#overview">Overview</a>
+      <a href="#cards">Cards</a>
+      <a href="#interactive">Interactive</a>
+    </nav>
+  </header>
+
+  <main>
+    <section id="overview" class="hero">
+      <div>
+        <p class="eyebrow">NATIVE C++20 RENDERER</p>
+        <h1>HTML, CSS and JavaScript<br><span>in one test page</span></h1>
+        <p class="lede">Use this page to test layout, selectors, colors, inline styles, DOM mutation, timers, clicks and external CSS/JS loading.</p>
+        <button id="hero-button" class="primary">Run demo</button>
+      </div>
+      <div class="preview" aria-label="render preview">
+        <div class="preview-window"><i></i><i></i><i></i></div>
+        <div class="preview-grid"><b></b><b></b><b></b><b></b><b></b><b></b></div>
+      </div>
+    </section>
+
+    <section id="cards" class="cards">
+      <article class="card"><div class="icon blue">DOM</div><h2>DOM</h2><p id="dom-count">Counting elements…</p></article>
+      <article class="card"><div class="icon purple">CSS</div><h2>CSS cascade</h2><p>Classes, IDs, inline styles and media queries.</p></article>
+      <article class="card"><div class="icon green">JS</div><h2>SpiderMonkey</h2><p id="js-status">Waiting for script.</p></article>
+    </section>
+
+    <section id="interactive" class="demo-panel">
+      <h2>Live interaction</h2>
+      <div class="counter"><span id="count">0</span><small>clicks</small></div>
+      <div class="actions">
+        <button id="decrease">-1</button>
+        <button id="increase" class="primary">+1</button>
+        <button id="reset">Reset</button>
+      </div>
+      <p id="message">Press a button or wait for the timer.</p>
+    </section>
+  </main>
+
+  <script src="script.js"></script>
+</body>
+</html>

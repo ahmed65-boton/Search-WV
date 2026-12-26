@@ -1,0 +1,43 @@
+:root { --ink: #0f172a; --muted: #64748b; --blue: #2563eb; --line: #dbe4f0; --surface: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: #f6f8fc; font-family: Segoe UI, sans-serif; }
+a { color: inherit; text-decoration: none; }
+.topbar { height: 68px; padding: 0 7%; background: #ffffff; border-bottom: 1px solid var(--line); }
+.brand { display: inline-block; width: 44%; height: 68px; line-height: 68px; }
+.brand-mark { display: inline-block; width: 34px; height: 34px; margin-right: 9px; border-radius: 9px; background: var(--blue); color: white; text-align: center; line-height: 34px; }
+nav { display: inline-block; width: 55%; text-align: right; line-height: 68px; }
+nav a { display: inline-block; margin-left: 28px; color: #475569; font-weight: 600; }
+main { width: 86%; max-width: 1100px; margin: 0 auto; }
+.hero { min-height: 360px; padding: 48px 0 30px; }
+.hero > div { display: inline-block; vertical-align: middle; width: 49%; }
+.eyebrow { color: var(--blue); font-size: 12px; font-weight: 800; letter-spacing: 2px; }
+h1 { margin: 12px 0 16px; font-size: 48px; line-height: 1.05; }
+h1 span { color: var(--blue); }
+.lede { max-width: 520px; color: var(--muted); line-height: 1.7; }
+button { min-width: 94px; height: 38px; border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--ink); font-size: 14px; font-weight: 700; }
+button.primary { border-color: var(--blue); background: var(--blue); color: white; }
+.preview { box-sizing: border-box; height: 270px; padding: 20px; border: 1px solid var(--line); border-radius: 14px; background: white; }
+.preview-window { height: 32px; border-bottom: 1px solid var(--line); }
+.preview-window i { display: inline-block; width: 8px; height: 8px; margin: 4px 4px 0 0; border-radius: 50%; background: #cbd5e1; }
+.preview-grid { margin-top: 22px; }
+.preview-grid b { display: inline-block; width: 28%; height: 65px; margin: 0 4% 18px 0; border-radius: 8px; background: #eef4ff; }
+.cards { margin: 12px 0 24px; }
+.card { display: inline-block; width: 31.3%; margin-right: 2.5%; padding: 22px; vertical-align: top; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.card:last-child { margin-right: 0; }
+.card h2 { margin: 14px 0 6px; font-size: 19px; }
+.card p { color: var(--muted); line-height: 1.5; }
+.icon { width: 42px; height: 42px; border-radius: 10px; color: white; text-align: center; line-height: 42px; font-weight: 800; }
+.icon.blue { background: #2563eb; } .icon.purple { background: #7c3aed; } .icon.green { background: #059669; }
+.demo-panel { margin: 32px 0 80px; padding: 28px; border: 1px solid var(--line); border-radius: 14px; background: white; }
+.counter { display: inline-block; width: 180px; vertical-align: middle; }
+.counter span { display: block; font-size: 64px; font-weight: 800; color: var(--blue); }
+.counter small { color: var(--muted); }
+.actions { display: inline-block; vertical-align: middle; }
+.actions button { margin-right: 8px; }
+#message { color: var(--muted); }
+@media (max-width: 700px) {
+  .brand, nav { width: 100%; text-align: left; } nav { display: none; }
+  main { width: 92%; }
+  .hero > div, .card { display: block; width: 100%; margin: 12px 0; }
+  h1 { font-size: 38px; }
+}

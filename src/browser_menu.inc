@@ -141,6 +141,10 @@ extern "C" const wchar_t* view_closed_url(int index){
     closedURL=library_ui::closed[index].url;
     return closedURL.c_str();
 }
+extern "C" void view_clear_window_history(void){
+    library_ui::history.clear();
+    library_ui::closed.clear();
+}
 extern "C" void view_menu(int a,POINT pt){
     using namespace library_ui;
     if(a==A_MENU){

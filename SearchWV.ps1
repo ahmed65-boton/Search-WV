@@ -124,10 +124,20 @@ do {
 } while([DateTime]::UtcNow -lt $deadline)
 if($remaining.Count){throw "Could not close Search WV process(es): $($remaining.Id -join ', ')"}
 
-# Keep the CMake tree for fast incremental builds. Use -Clean for a fresh build.
-if($Clean -and (Test-Path -LiteralPath $out)){
-    Write-Host "Cleaning build cache: $out" -ForegroundColor Yellow
-    Remove-Item -LiteralPath $out -Recurse -Force
+# Keep the CMake tree for fast incremental builds. Use -Clean to remove build
+# outputs, the SDK cache, the system dependency cache, and downloaded archives.
+if($Clean){
+    foreach($cleanPath in @(
+        $out,
+        (Join-Path $env:LOCALAPPDATA 'Search WV\Cache'),
+        (Join-Path $env:LOCALAPPDATA 'SearchWV-SDK'),
+        (Join-Path $env:LOCALAPPDATA 'SearchWV-Cache')
+    )){
+        if(Test-Path -LiteralPath $cleanPath){
+            Write-Host "Cleaning cache: $cleanPath" -ForegroundColor Yellow
+            Remove-Item -LiteralPath $cleanPath -Recurse -Force
+        }
+    }
 }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
@@ -149,7 +159,7 @@ function Test-SearchSdk([string]$dir){
 }
 if(!(Test-SearchSdk $WebView2SdkDir)){
     $WebView2SdkDir=$null
-    foreach($folder in @("$env:USERPROFILE\.nuget\packages\microsoft.web.webview2","$env:LOCALAPPDATA\SearchWV-SDK","$Project\sdk","$Project\tools","$Project\packages")){
+    foreach($folder in @("$env:USERPROFILE\.nuget\packages\microsoft.web.webview2","$env:LOCALAPPDATA\Search WV\Cache\WebView2-SDK","$env:LOCALAPPDATA\SearchWV-SDK","$Project\sdk","$Project\tools","$Project\packages")){
         if(!(Test-Path -LiteralPath $folder)){continue}
         $WebView2SdkDir=Get-ChildItem -LiteralPath $folder -Filter WebView2.h -File -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | ForEach-Object { $_.Directory.Parent.Parent.Parent.FullName } | Where-Object {Test-SearchSdk $_} | Select-Object -First 1
         if($WebView2SdkDir){break}
@@ -160,7 +170,7 @@ if(!$WebView2SdkDir){
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $version=(Invoke-RestMethod "$base/index.json").versions | Where-Object {$_ -match '^\d+\.\d+\.\d+\.\d+$'} | Select-Object -Last 1
     if(!$version){throw 'No stable WebView2 SDK found.'}
-    $WebView2SdkDir="$env:LOCALAPPDATA\SearchWV-SDK\$version"
+    $WebView2SdkDir="$env:LOCALAPPDATA\Search WV\Cache\WebView2-SDK\$version"
     if(!(Test-SearchSdk $WebView2SdkDir)){
         $archive=Join-Path $env:TEMP ("wv2-"+[guid]::NewGuid().ToString()+".zip")
         try{
@@ -172,7 +182,7 @@ if(!$WebView2SdkDir){
 if(!(Test-SearchSdk $WebView2SdkDir)){throw 'Missing WebView2 x64 SDK. Supply -WebView2SdkDir pointing to the package root.'}
 Write-Host "WebView2 $WebView2SdkDir"
 $ariaPackage=$null
-$cacheRoot=Join-Path $env:LOCALAPPDATA 'SearchWV-Cache'
+$cacheRoot=Join-Path $env:LOCALAPPDATA 'Search WV\Cache'
 New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
 if($Aria2Path){$ariaPackage=Split-Path -Parent ([IO.Path]::GetFullPath($Aria2Path))}
 else{
@@ -201,7 +211,7 @@ $exe=Join-Path $out 'Release\Search WV.exe'
 function Build-SearchWVRelease{
     Invoke-SearchBuild -S $root -B $obj -G 'Visual Studio 17 2022' -A x64 "-DWEBVIEW2_SDK_DIR:PATH=$WebView2SdkDir" "-DSWV_VERSION:STRING=$Version" "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY:PATH=$out" '-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded'
     $parallel=[Math]::Max(2,[Environment]::ProcessorCount)
-    Invoke-SearchBuild --build $obj --config Release --target SearchWV SearchWV-Setup SearchWV-Updater --parallel $parallel
+    Invoke-SearchBuild --build $obj --config Release --target SearchWV SearchWV-Updater SearchWV-Deletion --parallel $parallel
 }
 Build-SearchWVRelease
 if(!(Test-Path -LiteralPath $exe -PathType Leaf)){throw "Missing $exe"}
@@ -209,12 +219,39 @@ Copy-Item -LiteralPath $Aria2Path -Destination (Join-Path (Split-Path $exe) 'ari
 $releaseDir=Split-Path $exe
 $setupExe=Join-Path $releaseDir 'Search WV Setup.exe'
 $updaterExe=Join-Path $releaseDir 'Search WV Updater.exe'
-if(!(Test-Path -LiteralPath $setupExe -PathType Leaf) -or !(Test-Path -LiteralPath $updaterExe -PathType Leaf)){throw 'Missing installer or updater executable.'}
+$deletionExe=Join-Path $releaseDir 'Search WV Deletion.exe'
+if(!(Test-Path -LiteralPath $updaterExe -PathType Leaf) -or !(Test-Path -LiteralPath $deletionExe -PathType Leaf)){throw 'Missing updater or deletion executable.'}
+
+# Generate RCDATA payload entries only after the release binaries exist, then
+# compile Setup with all install payloads embedded in the resulting executable.
+$termsPath=Join-Path $obj 'installer_terms.txt'
+$terms=Get-Content -LiteralPath (Join-Path $root 'src\installer_terms.txt') -Raw
+$ariaLicense=Join-Path (Split-Path -Parent $Aria2Path) 'COPYING'
+if(Test-Path -LiteralPath $ariaLicense){$terms+="`r`n`r`n----- aria2 COPYING -----`r`n"+(Get-Content -LiteralPath $ariaLicense -Raw)}
+[IO.File]::WriteAllText($termsPath,$terms,[Text.UTF8Encoding]::new($false))
+$payloadRc=Join-Path $obj 'installer_payload.rc'
+$payloads=@(
+    @{Id='IDR_PAYLOAD_SEARCHWV';Path=$exe},
+    @{Id='IDR_PAYLOAD_UPDATER';Path=$updaterExe},
+    @{Id='IDR_PAYLOAD_ARIA2';Path=(Join-Path $releaseDir 'aria2c.exe')},
+    @{Id='IDR_PAYLOAD_DELETION';Path=$deletionExe},
+    @{Id='IDR_PAYLOAD_TOS';Path=$termsPath}
+)
+$rcLines=@('#include "installer_resource.h"')
+foreach($payload in $payloads){
+    $resourcePath=[IO.Path]::GetFullPath($payload.Path).Replace([char]92,[char]47)
+    $rcLines+="$($payload.Id) RCDATA `"$resourcePath`""
+}
+[IO.File]::WriteAllText($payloadRc,($rcLines -join "`r`n")+"`r`n",[Text.UTF8Encoding]::new($false))
+Invoke-SearchBuild -S $root -B $obj -G 'Visual Studio 17 2022' -A x64 "-DWEBVIEW2_SDK_DIR:PATH=$WebView2SdkDir" "-DSWV_VERSION:STRING=$Version" "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY:PATH=$out" '-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded'
+$parallel=[Math]::Max(2,[Environment]::ProcessorCount)
+Invoke-SearchBuild --build $obj --config Release --target SearchWV-Setup --parallel $parallel
+if(!(Test-Path -LiteralPath $setupExe -PathType Leaf)){throw 'Missing self-contained setup executable.'}
 if($CertificateThumbprint){
     $cert=@(Get-ChildItem Cert:\CurrentUser\My,Cert:\LocalMachine\My -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -replace '\s','' -eq ($CertificateThumbprint -replace '\s','') -and $_.HasPrivateKey }) | Select-Object -First 1
     if(!$cert){throw 'The Authenticode certificate/private key was not found.'}
     if(!$UpdatePublisherThumbprint){$UpdatePublisherThumbprint=$cert.Thumbprint}
-    foreach($signedFile in @($exe,$setupExe,$updaterExe)){
+    foreach($signedFile in @($exe,$setupExe,$updaterExe,$deletionExe)){
         $sigArgs=@{FilePath=$signedFile;Certificate=$cert;HashAlgorithm='SHA256'}
         if($TimestampUrl){$sigArgs.TimestampServer=$TimestampUrl}
         $signature=Set-AuthenticodeSignature @sigArgs
@@ -266,6 +303,7 @@ if($Export){
     Copy-Item -LiteralPath (Join-Path (Split-Path $exe) 'aria2c.exe') -Destination $stage
     Copy-Item -LiteralPath (Join-Path (Split-Path $exe) 'Search WV Setup.exe') -Destination $stage
     Copy-Item -LiteralPath (Join-Path (Split-Path $exe) 'Search WV Updater.exe') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path (Split-Path $exe) 'Search WV Deletion.exe') -Destination $stage
     $runtimeMarker=Join-Path $portableRoot '.webview-runtime-source'
     $runtimeTarget=Join-Path $stage 'WebView2Runtime'
     $runtimeReady=(Test-Path -LiteralPath (Join-Path $runtimeTarget 'msedgewebview2.exe')) -and
@@ -320,6 +358,9 @@ The aria2 source archive and license notices are included for redistribution com
     Write-Host "Portable ZIP: $ExportPath" -ForegroundColor Green
 }
 elseif($Installer){
+    foreach($requiredFile in @($exe,$setupExe,$updaterExe,$deletionExe,(Join-Path $releaseDir 'aria2c.exe'))){
+        if(!(Test-Path -LiteralPath $requiredFile -PathType Leaf)){throw "Offline installer package is missing $requiredFile"}
+    }
     $setupArgs=if($UpdateManifestUrl){'/manifest `"'+$UpdateManifestUrl+'`"'}else{''}
     Start-Process -FilePath $setupExe -ArgumentList $setupArgs -WorkingDirectory $releaseDir
 }

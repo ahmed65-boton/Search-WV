@@ -11,6 +11,7 @@ void swvd_shutdown(void);
 #include <string.h>
 #include <wchar.h>
 #include <stdbool.h>
+#include <shlobj.h>
 #include "search_fallback.h"
 #include "resource.h"
 #include "ui.h"
@@ -43,28 +44,81 @@ static int dpi = 96;
 static int theme = 0;
 static int provider = 0;
 static int hot = A_NONE, pressed = A_NONE;
-static BOOL settings = FALSE, performancePage=FALSE, experimental=FALSE;
+#ifndef SWV_VERSION
+#define SWV_VERSION L"0.1.0"
+#endif
+static BOOL settings = FALSE, experimental=FALSE;
 static BOOL historyPage=FALSE;
+enum { SEC_GENERAL, SEC_PERFORMANCE, SEC_DOWNLOADS, SEC_DATA, SEC_UPDATES, SEC_ABOUT, SEC_COUNT };
+static int settingsSection=SEC_GENERAL;
+static int settingsContentLeft=0;
+static wchar_t settingsNotice[128];
+#define SETTINGS_ROWS 28
+#define SETTINGS_HEADS 10
+static RECT sRow[SETTINGS_ROWS],sHead[SETTINGS_HEADS],sFoot;
+static int sRowCount,sHeadCount;
 #define HISTORY_LIMIT 200
 static wchar_t historyURLs[HISTORY_LIMIT][8192];
 static int historyCount=0;
 static RECT historyClearRect,historyRowRect[HISTORY_LIMIT];
-static DWORD tuning[P_COUNT]={0,1,0,1,0,0,0};
-static const DWORD choices[P_COUNT]={3,2,3,2,3,2,2};
+static DWORD tuning[P_COUNT]={0,2,0,1,0,0,0};
+static const DWORD choices[P_COUNT]={3,3,3,2,3,2,2};
 static const wchar_t *keys[P_COUNT]={L"Prewarm",L"InactiveMode",L"RecentTabs",
     L"LowMemory",L"RendererHint",L"DisableTranslate",L"DisableHints"};
 static const wchar_t *labels[P_COUNT]={L"Startup",L"Background tabs",L"Recent tabs kept",
     L"Inactive memory target",L"Renderer limit",L"Translate",L"Optimization hints"};
 static const wchar_t *values[P_COUNT][3]={
     {L"On demand",L"Warm engine",L"One spare"},
-    {L"Keep running",L"Suspend",NULL},
+    {L"Keep running",L"Suspend",L"Recycle"},
     {L"None",L"One",L"Three"},
     {L"Normal",L"Low"},
     {L"Automatic",L"2 requested",L"4 requested"},
     {L"Default",L"Disable"},
     {L"Default",L"Disable"}
 };
+static const wchar_t *tuneDesc[P_COUNT]={
+    L"When the WebView2 engine starts. On demand saves startup memory.",
+    L"Keep hidden tabs running, suspend them, or recycle them.",
+    L"Recent hidden tabs to keep loaded before recycling.",
+    L"Low asks WebView2 to reduce memory for hidden tabs.",
+    L"Experimental renderer process limit. Restart to apply.",
+    L"Experimental switch that disables built-in Translate.",
+    L"Experimental switch that disables optimization hints."
+};
+static const wchar_t *sectionNames[SEC_COUNT]={
+    L"General",L"Performance",L"Downloads",L"Privacy & data",L"Updates",L"About"
+};
+static const int sectionIcons[SEC_COUNT]={
+    SVG_SETTINGS,SVG_SYSTEM,SVG_DOWNLOAD,SVG_SHIELD,SVG_RELOAD,SVG_INFO
+};
+static const int sectionActions[SEC_COUNT]={
+    A_NAV_GENERAL,A_NAV_PERFORMANCE,A_NAV_DOWNLOADS,A_NAV_DATA,A_NAV_UPDATES,A_NAV_ABOUT
+};
 static wchar_t folder[4096];
+
+static BOOL perf_page(void){return settings&&!historyPage&&settingsSection==SEC_PERFORMANCE;}
+
+static void swv_remove_tree(const wchar_t *path){
+    if(!path||!path[0])return;
+    wchar_t pattern[MAX_PATH];swprintf_s(pattern,MAX_PATH,L"%ls\\*",path);
+    WIN32_FIND_DATAW fd;HANDLE h=FindFirstFileW(pattern,&fd);
+    if(h==INVALID_HANDLE_VALUE){RemoveDirectoryW(path);return;}
+    do{
+        if(!wcscmp(fd.cFileName,L".")||!wcscmp(fd.cFileName,L".."))continue;
+        wchar_t child[MAX_PATH];swprintf_s(child,MAX_PATH,L"%ls\\%ls",path,fd.cFileName);
+        if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)swv_remove_tree(child);
+        else DeleteFileW(child);
+    }while(FindNextFileW(h,&fd));
+    FindClose(h);RemoveDirectoryW(path);
+}
+
+static void swv_clear_dependency_cache(void){
+    wchar_t local[MAX_PATH];if(FAILED(SHGetFolderPathW(NULL,CSIDL_LOCAL_APPDATA,NULL,0,local)))return;
+    wchar_t cache[MAX_PATH],legacy[MAX_PATH];
+    swprintf_s(cache,MAX_PATH,L"%ls\\Search WV\\Cache",local);
+    swprintf_s(legacy,MAX_PATH,L"%ls\\SearchWV-Cache",local);
+    swv_remove_tree(cache);swv_remove_tree(legacy);
+}
 
 #define MAX_TABS 128
 #define TAB_PICK 1000
@@ -87,6 +141,7 @@ static int firstTab=0;
 static int nextTabId=2;
 static BOOL privateWindow,full;
 static int scrollSettings,scrollMax;
+static int layoutWidth=-1,layoutHeight=-1,layoutDpi=-1,layoutFull=-1,layoutSettings=-1,layoutSection=-1,layoutHistory=-1,layoutExperiments=-1,layoutTabCount=-1,layoutActive=-1;
 static void find_show(void);
 static void find_close(void);
 static void find_apply(BOOL restart,BOOL backwards);
@@ -174,6 +229,22 @@ static void load_preferences(void) {
         DWORD v=0,n=sizeof(v);
         if(RegGetValueW(key,NULL,keys[i],RRF_RT_REG_DWORD,NULL,&v,&n)==ERROR_SUCCESS &&
            v<choices[i])tuning[i]=v;
+    }
+    DWORD migrated=0,migratedBytes=sizeof(migrated);
+    if(RegGetValueW(key,NULL,L"BackgroundTabsV2",RRF_RT_REG_DWORD,NULL,
+        &migrated,&migratedBytes)!=ERROR_SUCCESS){
+        // Recycle became the default; older builds stored only Keep running/Suspend.
+        tuning[P_IDLE]=2;
+        if(!privateWindow){
+            HKEY writeKey=NULL;
+            if(RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\Search WV",0,NULL,0,
+               KEY_SET_VALUE,NULL,&writeKey,NULL)==ERROR_SUCCESS){
+                DWORD mode=tuning[P_IDLE],flag=1;
+                RegSetValueExW(writeKey,keys[P_IDLE],0,REG_DWORD,(BYTE*)&mode,sizeof(mode));
+                RegSetValueExW(writeKey,L"BackgroundTabsV2",0,REG_DWORD,(BYTE*)&flag,sizeof(flag));
+                RegCloseKey(writeKey);
+            }
+        }
     }
     bytes = sizeof(folder);
     DWORD type = 0;
@@ -401,6 +472,98 @@ static void layout_tabs(int width) {
     hit[A_NEW_TAB]=R(x+S(3),S(4),S(30),S(29));
 }
 
+#define ROW_STD S(68)
+static RECT segment_rect(RECT row,int count,int bw,int i){
+    int gap=S(4);
+    int total=count*bw+(count-1)*gap;
+    int x=row.right-S(18)-total;
+    int y=row.top+(row.bottom-row.top-S(34))/2;
+    return R(x+i*(bw+gap),y,bw,S(34));
+}
+static int settings_row(int x,int y,int w,int h,int action){
+    RECT r=R(x,y,w,h);
+    if(sRowCount<SETTINGS_ROWS)sRow[sRowCount++]=r;
+    if(action)hit[action]=r;
+    return y+h+S(10);
+}
+static int settings_head(int x,int y,int w){
+    if(sHeadCount<SETTINGS_HEADS)sHead[sHeadCount++]=R(x,y,w,S(18));
+    return y+S(26);
+}
+static void layout_settings(int w,int h){
+    sRowCount=0;sHeadCount=0;
+    int width=w-S(48);if(width>S(980))width=S(980);
+    int x=(w-width)/2;
+    int side=S(188);
+    settingsContentLeft=x+side+S(20);
+    int cx=settingsContentLeft;
+    int cw=x+width-cx;
+    int ny=S(172);
+    for(int i=0;i<SEC_COUNT;i++){
+        hit[sectionActions[i]]=R(x,ny,side,S(38));
+        ny+=S(44);
+    }
+    int y=S(190);
+    if(settingsSection==SEC_GENERAL){
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,0);
+        {RECT rr=sRow[sRowCount-1];
+         hit[A_SYSTEM]=segment_rect(rr,3,S(84),0);
+         hit[A_LIGHT]=segment_rect(rr,3,S(84),1);
+         hit[A_DARK]=segment_rect(rr,3,S(84),2);}
+        y=settings_row(cx,y,cw,ROW_STD,A_SWV_SCROLL);
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,0);
+        {RECT rr=sRow[sRowCount-1];
+         hit[A_GOOGLE]=segment_rect(rr,2,S(104),0);
+         hit[A_DDG]=segment_rect(rr,2,S(104),1);}
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,A_HISTORY);
+        y=settings_row(cx,y,cw,ROW_STD,A_ACCOUNTS);
+    } else if(settingsSection==SEC_PERFORMANCE){
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,A_ADAPTIVE);
+        y=settings_row(cx,y,cw,ROW_STD,A_SWV_GAME);
+        y=settings_row(cx,y,cw,S(100),0);
+        y=settings_head(cx,y,cw);
+        for(int i=0;i<(experimental?P_COUNT:P_LIMIT);i++)
+            y=settings_row(cx,y,cw,ROW_STD,A_P0+i);
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,A_SWV_EXPERIMENTS);
+    } else if(settingsSection==SEC_DOWNLOADS){
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,A_FOLDER);
+        y=settings_row(cx,y,cw,ROW_STD,A_RESET);
+        y=settings_row(cx,y,cw,ROW_STD,A_DOWNLOAD);
+    } else if(settingsSection==SEC_DATA){
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,A_CLEAR_HISTORY);
+        y=settings_row(cx,y,cw,ROW_STD,A_CLEAR_SITES);
+        y=settings_row(cx,y,cw,ROW_STD,A_CLEAR_CACHE);
+        y=settings_row(cx,y,cw,ROW_STD,A_CLEAR_DOWNLOADS);
+        y=settings_row(cx,y,cw,ROW_STD,A_CLEAR_WINDOW);
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,A_ACCOUNTS);
+    } else if(settingsSection==SEC_UPDATES){
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,A_UPDATE);
+        y=settings_row(cx,y,cw,ROW_STD,0);
+    } else {
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,0);
+        y=settings_row(cx,y,cw,ROW_STD,0);
+        y=settings_head(cx,y,cw);
+        y=settings_row(cx,y,cw,ROW_STD,A_CACHE);
+        y=settings_row(cx,y,cw,ROW_STD,A_DELETE);
+    }
+    sFoot=R(cx,y,cw,S(44));
+    int bottom=sFoot.bottom;
+    if(sRowCount)bottom=sRow[sRowCount-1].bottom;
+    scrollMax=bottom+S(36)-h;
+    if(scrollMax<0)scrollMax=0;
+    if(scrollSettings>scrollMax)scrollSettings=scrollMax;
+}
+
 static void layout(void) {
     if (!window || IsIconic(window)) return;
 
@@ -408,6 +571,18 @@ static void layout(void) {
     GetClientRect(window, &r);
     int w = r.right;
     int h = r.bottom;
+
+    if(layoutWidth==w&&layoutHeight==h&&layoutDpi==dpi&&layoutFull==(full?1:0)&&
+       layoutSettings==(settings?1:0)&&layoutSection==settingsSection&&
+       layoutHistory==(historyPage?1:0)&&layoutExperiments==(experimental?1:0)&&
+       layoutTabCount==tabCount&&layoutActive==activeTab)
+        return;
+
+    layoutWidth=w;layoutHeight=h;layoutDpi=dpi;
+    layoutFull=full?1:0;layoutSettings=settings?1:0;
+    layoutSection=settingsSection;layoutHistory=historyPage?1:0;
+    layoutExperiments=experimental?1:0;
+    layoutTabCount=tabCount;layoutActive=activeTab;
 
     ZeroMemory(hit, sizeof(hit));
     if(full){
@@ -461,67 +636,22 @@ static void layout(void) {
     }
 
     if (settings) {
-        scrollMax=historyPage
-            ? (historyCount*S(58)+S(210)-h)
-            : S(performancePage?618:658)-h;
-        if(scrollMax<0)scrollMax=0;
-        if(scrollSettings>scrollMax)scrollSettings=scrollMax;
-        int width = w-S(48);
-        if (width > S(850)) width = S(850);
-
-        int x = (w-width)/2;
-        panel = R(x, S(103), width, S(400));
-
-        if(historySearch) {
-            if(historyPage) {
+        if(historyPage) {
+            int width = w-S(48);
+            if (width > S(850)) width = S(850);
+            int x = (w-width)/2;
+            panel = R(x, S(103), width, S(400));
+            if(historySearch) {
                 MoveWindow(historySearch,panel.left+S(16),S(158),S(280),S(36),TRUE);
                 ShowWindow(historySearch,SW_SHOW);
-            } else ShowWindow(historySearch,SW_HIDE);
-        }
-
-        int inner = width-S(32);
-        int bw = (inner-S(16))/3;
-
-        hit[A_PERF]=R(x+width-S(184),S(108),S(184),S(38));
-        if(performancePage) {
-
-            hit[A_ADAPTIVE]=R(
-                x,
-                S(154+(experimental?P_COUNT:P_LIMIT)*47+2),
-                width,
-                S(39)
-            );
-
-            for(int i=0;i<(experimental?P_COUNT:P_LIMIT);i++)
-                hit[A_P0+i]=R(x,S(154+i*47),width,S(41));
+            }
+            scrollMax=historyCount*S(58)+S(210)-h;
+            if(scrollMax<0)scrollMax=0;
+            if(scrollSettings>scrollMax)scrollSettings=scrollMax;
         } else {
-        hit[A_SYSTEM] = R(x+S(16), S(198), bw, S(57));
-        hit[A_LIGHT] = R(x+S(24)+bw, S(198), bw, S(57));
-        hit[A_DARK] = R(x+S(32)+bw*2, S(198), bw, S(57));
-
-        int half = (inner-S(8))/2;
-
-        hit[A_GOOGLE] = R(x+S(16), S(307), half, S(42));
-        hit[A_DDG] = R(x+S(24)+half, S(307), half, S(42));
-
-        hit[A_FOLDER] = R(x+width-S(170), S(407), S(154), S(36));
-        hit[A_RESET] = R(x+width-S(170), S(450), S(154), S(30));
-        hit[A_ACCOUNTS]=R(x,S(510),width,S(46));
-
-        {
-            int swvButton=(width-S(16))/3;
-
-            hit[A_SWV_EXPERIMENTS]=
-                R(x,S(564),swvButton,S(40));
-
-            hit[A_SWV_GAME]=
-                R(x+swvButton+S(8),S(564),swvButton,S(40));
-
-            hit[A_SWV_SCROLL]=
-                R(x+2*(swvButton+S(8)),S(564),swvButton,S(40));
-        }
-
-        hit[A_UPDATE]=R(x,S(612),width,S(42));
+            if(historySearch)ShowWindow(historySearch,SW_HIDE);
+            layout_settings(w,h);
+            panel=R(0,S(86),w,h-S(86));
         }
     }
 
@@ -572,35 +702,6 @@ static void icon_button(HDC dc, int action, int icon) {
         r.top+(r.bottom-r.top-size)/2, size, color);
 }
 
-static void option(HDC dc, int action, int icon,
-    const wchar_t *label, BOOL selected) {
-
-    RECT r = hit[action];
-    COLORREF bg = selected ? c.selected :
-        (hot == action ? c.hover : c.card);
-
-    rounded(dc, r, bg, selected ? c.accent : c.border, 12);
-
-    if (icon >= 0) {
-        svg_draw(dc, icon, r.left+S(13),
-            r.top+(r.bottom-r.top-S(20))/2, S(20),
-            selected ? c.accent : c.muted);
-
-        r.left += S(43);
-    } else {
-        r.left += S(12);
-    }
-
-    r.right -= S(15);
-
-    text(dc, r, label, titleFont,
-        selected ? c.accent : c.text, DT_LEFT);
-
-    if (selected)
-        svg_draw(dc, SVG_CHECK, r.right-S(14),
-            r.top+(r.bottom-r.top-S(15))/2, S(15), c.accent);
-}
-
 static BOOL history_matches(int i) {
     if(!historyQuery[0])return TRUE;
     return switch_contains(historyURLs[i],historyQuery);
@@ -644,133 +745,250 @@ static void paint_history(HDC dc) {
     }
 }
 
-static void paint_settings(HDC dc) {
-    int x = panel.left, w = panel.right-panel.left;
+static void paint_switch(HDC dc,int action,BOOL on){
+    RECT row=hit[action];
+    int w=S(44),h=S(24);
+    RECT track=R(row.right-S(18)-w,row.top+(row.bottom-row.top-h)/2,w,h);
+    rounded(dc,track,on?c.accent:c.field,on?c.accent:c.border,h/2);
+    int k=h-S(6);
+    RECT knob=R(on?track.right-S(3)-k:track.left+S(3),track.top+S(3),k,k);
+    rounded(dc,knob,on?RGB(255,255,255):c.muted,on?RGB(255,255,255):c.muted,k/2>0?k/2:1);
+}
 
-    RECT nav=hit[A_PERF];
-    rounded(dc,nav,hot==A_PERF?c.hover:c.selected,c.border,10);
-    svg_draw(dc,performancePage?SVG_BACK:SVG_SETTINGS,nav.left+S(12),nav.top+S(10),S(18),c.accent);
-    nav.left+=S(24);
-    text(dc,nav,performancePage?L"General":L"Performance",titleFont,c.text,DT_CENTER);
-    if(performancePage) {
-        text(dc,R(x,S(109),w-S(202),S(38)),L"Performance",headingFont,c.text,DT_LEFT);
-        int count=experimental?P_COUNT:P_LIMIT;
-        for(int i=0;i<count;i++) {
-            RECT row=hit[A_P0+i];
-            if(!RectVisible(dc,&row))continue;
-            rounded(dc,row,hot==A_P0+i?c.hover:c.card,c.border,10);
-            svg_draw(dc,i==P_START?SVG_HOME:i==P_IDLE?SVG_RELOAD:SVG_SYSTEM,
-                     row.left+S(14),row.top+S(11),S(18),c.muted);
-            svg_draw(dc,SVG_FORWARD,row.right-S(30),row.top+S(12),S(16),c.accent);
-            RECT name=row;
-            name.left+=S(44);
-            name.right-=S(218);
-            text(dc,name,labels[i],titleFont,c.text,DT_LEFT);
-            row.left=row.right-S(210);
-            row.right-=S(42);
-            text(dc,row,values[i][tuning[i]],titleFont,c.accent,DT_RIGHT);
-        }
-        int y=154+count*47;
+static void paint_row_shell(HDC dc,RECT row,BOOL hovered){
+    rounded(dc,row,hovered?c.hover:c.card,hovered?c.accent:c.border,14);
+}
 
-        option(
-            dc,A_ADAPTIVE,SVG_SYSTEM,
-            L"Adaptive performance",
-            swv_perf_enabled()
-        );
+static void paint_row_text(HDC dc,RECT row,const wchar_t *title,
+    const wchar_t *desc,int rightCut,COLORREF titleColor){
+    int width=row.right-row.left-S(36)-rightCut;
+    if(width<S(60))width=S(60);
+    text(dc,R(row.left+S(18),row.top+S(10),width,S(22)),
+        title,titleFont,titleColor,DT_LEFT);
+    if(desc&&*desc)
+        text(dc,R(row.left+S(18),row.top+S(33),width,S(20)),
+            desc,bodyFont,c.muted,DT_LEFT);
+}
 
-        text(
-            dc,R(x,S(y+46),w,S(23)),
-            swv_perf_status(),
-            bodyFont,c.accent,DT_LEFT
-        );
+static void paint_toggle_row(HDC dc,int action,const wchar_t *title,
+    const wchar_t *desc,BOOL on){
+    RECT row=hit[action];
+    if(IsRectEmpty(&row)||!RectVisible(dc,&row))return;
+    paint_row_shell(dc,row,hot==action);
+    paint_row_text(dc,row,title,desc,S(74),c.text);
+    paint_switch(dc,action,on);
+}
 
-        text(
-            dc,R(x,S(y+70),w,S(23)),
-            swv_perf_stats(),
-            bodyFont,c.text,DT_LEFT
-        );
+static void paint_cycle_row(HDC dc,int action,const wchar_t *title,
+    const wchar_t *desc,const wchar_t *value){
+    RECT row=hit[action];
+    if(IsRectEmpty(&row)||!RectVisible(dc,&row))return;
+    paint_row_shell(dc,row,hot==action);
+    paint_row_text(dc,row,title,desc,S(230),c.text);
+    int w=S(200),h=S(34);
+    RECT pill=R(row.right-S(18)-w,row.top+(row.bottom-row.top-h)/2,w,h);
+    rounded(dc,pill,c.field,c.border,10);
+    text(dc,R(pill.left+S(12),pill.top,pill.right-pill.left-S(38),h),
+        value,titleFont,c.accent,DT_LEFT);
+    svg_draw(dc,SVG_FORWARD,pill.right-S(27),pill.top+(h-S(14))/2,S(14),c.muted);
+}
 
-        text(
-            dc,R(x,S(y+94),w,S(23)),
-            L"Automatic Minecraft detection, low RAM and battery saving.",
-            bodyFont,c.muted,DT_LEFT
-        );
+static void paint_action_row(HDC dc,int action,const wchar_t *title,
+    const wchar_t *desc,const wchar_t *button,BOOL danger){
+    RECT row=hit[action];
+    if(IsRectEmpty(&row)||!RectVisible(dc,&row))return;
+    COLORREF titleColor=danger?RGB(240,110,110):c.text;
+    paint_row_shell(dc,row,hot==action);
+    paint_row_text(dc,row,title,desc,S(154),titleColor);
+    int w=S(124),h=S(34);
+    RECT btn=R(row.right-S(18)-w,row.top+(row.bottom-row.top-h)/2,w,h);
+    rounded(dc,btn,c.field,danger?RGB(120,52,52):c.border,10);
+    text(dc,btn,button,titleFont,danger?RGB(240,110,110):c.accent,DT_CENTER);
+}
 
-        return;
+static void paint_info_row(HDC dc,int index,const wchar_t *title,const wchar_t *desc){
+    if(index<0||index>=sRowCount)return;
+    RECT row=sRow[index];
+    if(!RectVisible(dc,&row))return;
+    paint_row_shell(dc,row,FALSE);
+    paint_row_text(dc,row,title,desc,0,c.text);
+}
+
+static void paint_segment_row(HDC dc,int index,const wchar_t *title,
+    const wchar_t *desc,const wchar_t *const options[],const int actions[],
+    int count,int bw,int selected){
+    if(index<0||index>=sRowCount)return;
+    RECT row=sRow[index];
+    if(!RectVisible(dc,&row))return;
+    paint_row_shell(dc,row,FALSE);
+    int total=count*bw+(count-1)*S(4);
+    paint_row_text(dc,row,title,desc,total+S(12),c.text);
+    for(int i=0;i<count;i++){
+        RECT seg=segment_rect(row,count,bw,i);
+        BOOL on=i==selected;
+        rounded(dc,seg,on?c.selected:(hot==actions[i]?c.hover:c.field),
+            on?c.accent:c.border,10);
+        text(dc,seg,options[i],titleFont,on?c.accent:c.text,DT_CENTER);
     }
-    text(dc, R(x,S(111),w-S(202),S(35)),
-        L"Settings", headingFont, c.text, DT_LEFT);
+}
 
-    rounded(dc, R(x,S(158),w,S(113)),
-        c.card,c.border,14);
-
-    text(dc, R(x+S(16),S(164),w-S(32),S(29)),
-        L"Appearance", titleFont,c.text,DT_LEFT);
-
-    option(dc,A_SYSTEM,SVG_SYSTEM,L"System",theme==0);
-    option(dc,A_LIGHT,SVG_LIGHT,L"Light",theme==1);
-    option(dc,A_DARK,SVG_DARK,L"Dark",theme==2);
-
-    rounded(dc,R(x,S(281),w,S(83)),c.card,c.border,14);
-
-    text(dc,R(x+S(16),S(282),w-S(32),S(23)),
-        L"Search engine",titleFont,c.text,DT_LEFT);
-
-    option(dc,A_GOOGLE,-1,L"Google",provider==0);
-    option(dc,A_DDG,-1,L"DuckDuckGo",provider==1);
-
-    rounded(dc,R(x,S(375),w,S(123)),c.card,c.border,14);
-
-    text(dc,R(x+S(16),S(382),w-S(32),S(28)),
-        L"Downloads",titleFont,c.text,DT_LEFT);
-
-    svg_draw(dc,SVG_FOLDER,x+S(16),S(421),S(20),c.accent);
-
-    text(dc,R(x+S(45),S(411),w-S(230),S(38)),
-        folder[0] ? folder : L"Windows Downloads folder",
+static void paint_perf_info(HDC dc,int index){
+    if(index<0||index>=sRowCount)return;
+    RECT row=sRow[index];
+    if(!RectVisible(dc,&row))return;
+    paint_row_shell(dc,row,FALSE);
+    int left=row.left+S(18);
+    int width=row.right-row.left-S(36);
+    text(dc,R(left,row.top+S(10),width,S(22)),swv_perf_status(),
+        titleFont,c.accent,DT_LEFT);
+    text(dc,R(left,row.top+S(36),width,S(22)),swv_perf_stats(),
         bodyFont,c.text,DT_LEFT);
+    text(dc,R(left,row.top+S(62),width,S(22)),
+        L"Automatic low RAM, battery saving and Minecraft detection.",
+        bodyFont,c.muted,DT_LEFT);
+}
 
-    text(dc,R(x+S(16),S(452),w-S(210),S(28)),
-        folder[0] ? L"Files are saved in your chosen folder." :
-                    L"Files are saved in your Windows Downloads folder.",
+static void paint_settings_sidebar(HDC dc){
+    RECT cr;GetClientRect(window,&cr);
+    int width=cr.right-S(48);if(width>S(980))width=S(980);
+    int x=(cr.right-width)/2;
+    int side=S(188);
+    text(dc,R(x,S(100),side,S(36)),L"Settings",headingFont,c.text,DT_LEFT);
+    text(dc,R(x,S(138),side,S(20)),L"Search WV",bodyFont,c.muted,DT_LEFT);
+    for(int i=0;i<SEC_COUNT;i++){
+        RECT item=hit[sectionActions[i]];
+        if(IsRectEmpty(&item))continue;
+        BOOL selected=!historyPage&&settingsSection==i;
+        BOOL hovered=hot==sectionActions[i];
+        if(selected||hovered)
+            rounded(dc,item,selected?c.selected:c.hover,
+                selected?c.border:c.hover,11);
+        svg_draw(dc,sectionIcons[i],item.left+S(12),
+            item.top+(item.bottom-item.top-S(18))/2,S(18),
+            selected?c.accent:(hovered?c.text:c.muted));
+        RECT label=item;
+        label.left+=S(40);
+        label.right-=S(10);
+        text(dc,label,sectionNames[i],titleFont,
+            selected?c.accent:c.text,DT_LEFT);
+    }
+}
+
+static void paint_settings(HDC dc){
+    RECT cr;GetClientRect(window,&cr);
+    int width=cr.right-S(48);if(width>S(980))width=S(980);
+    int x=(cr.right-width)/2;
+    int cx=settingsContentLeft;
+    int cw=x+width-cx;
+
+    static const wchar_t *sectionDesc[SEC_COUNT]={
+        L"Appearance, search and everyday browsing.",
+        L"Choose how Search WV starts and handles inactive tabs.",
+        L"Control where downloaded files are saved.",
+        L"Clear saved data whenever you choose. Nothing is removed automatically on exit.",
+        L"Check for a newer version of Search WV.",
+        L"Version, maintenance and removal."
+    };
+
+    text(dc,R(cx,S(102),cw,S(38)),sectionNames[settingsSection],
+        headingFont,c.text,DT_LEFT);
+    text(dc,R(cx,S(143),cw,S(22)),sectionDesc[settingsSection],
         bodyFont,c.muted,DT_LEFT);
 
-    rounded(dc,hit[A_FOLDER],
-        hot==A_FOLDER?c.hover:c.selected,c.border,10);
+    int hi=0;
+    if(settingsSection==SEC_GENERAL){
+        static const wchar_t *heads[]={L"APPEARANCE",L"SEARCH",L"BROWSING"};
+        static const wchar_t *themeOptions[]={L"System",L"Light",L"Dark"};
+        static const int themeActions[]={A_SYSTEM,A_LIGHT,A_DARK};
+        static const wchar_t *engineOptions[]={L"Google",L"DuckDuckGo"};
+        static const int engineActions[]={A_GOOGLE,A_DDG};
+        for(int i=0;i<3;i++,hi++)
+            if(hi<sHeadCount)text(dc,sHead[hi],heads[i],bodyFont,c.muted,DT_LEFT);
+        paint_segment_row(dc,0,L"Theme",L"Choose how Search WV looks.",
+            themeOptions,themeActions,3,S(84),theme);
+        paint_toggle_row(dc,A_SWV_SCROLL,L"Smooth scrolling",
+            L"Animate scrolling and page movements.",(swvMode&4)!=0);
+        paint_segment_row(dc,2,L"Default search engine",
+            L"Used when you type a search instead of a URL.",
+            engineOptions,engineActions,2,S(104),provider);
+        paint_action_row(dc,A_HISTORY,L"Browsing history",
+            L"Open the history page with search.",L"Open",FALSE);
+        paint_action_row(dc,A_ACCOUNTS,L"Passwords & accounts",
+            L"Manage saved passwords and saved website data.",L"Manage",FALSE);
+    } else if(settingsSection==SEC_PERFORMANCE){
+        static const wchar_t *heads[]={L"MODES",L"TABS & MEMORY",L"ADVANCED"};
+        for(int i=0;i<3;i++,hi++)
+            if(hi<sHeadCount)text(dc,sHead[hi],heads[i],bodyFont,c.muted,DT_LEFT);
+        paint_toggle_row(dc,A_ADAPTIVE,L"Adaptive performance",
+            L"Automatically lower activity for low RAM, battery saver and Minecraft.",
+            swv_perf_enabled());
+        paint_toggle_row(dc,A_SWV_GAME,L"Minecraft mode",
+            L"Low-memory profile with a 5 second policy pass and reduced background activity.",
+            (swvMode&2)!=0);
+        paint_perf_info(dc,2);
+        int count=experimental?P_COUNT:P_LIMIT;
+        for(int i=0;i<count;i++)
+            paint_cycle_row(dc,A_P0+i,labels[i],tuneDesc[i],values[i][tuning[i]]);
+        paint_toggle_row(dc,A_SWV_EXPERIMENTS,L"Experimental WebView2 options",
+            L"Show renderer limit and feature switches. Restart to apply.",
+            (swvMode&1)!=0);
+    } else if(settingsSection==SEC_DOWNLOADS){
+        if(hi<sHeadCount)text(dc,sHead[hi++],L"SAVE LOCATION",bodyFont,c.muted,DT_LEFT);
+        paint_action_row(dc,A_FOLDER,L"Download folder",
+            folder[0]?folder:L"Windows Downloads folder",L"Choose folder",FALSE);
+        paint_action_row(dc,A_RESET,L"Use default folder",
+            L"Save files in your Windows Downloads folder.",L"Use default",FALSE);
+        paint_action_row(dc,A_DOWNLOAD,L"Open Downloads",
+            L"View active and completed downloads, or clear them.",L"Open",FALSE);
+    } else if(settingsSection==SEC_DATA){
+        static const wchar_t *heads[]={L"BROWSING DATA",L"ACCOUNTS"};
+        for(int i=0;i<2;i++,hi++)
+            if(hi<sHeadCount)text(dc,sHead[hi],heads[i],bodyFont,c.muted,DT_LEFT);
+        paint_action_row(dc,A_CLEAR_HISTORY,L"Browsing history",
+            L"Search WV history and WebView2 browsing history.",L"Clear",FALSE);
+        paint_action_row(dc,A_CLEAR_SITES,L"Cookies and site data",
+            L"Signs you out of websites and removes local site storage.",L"Clear",FALSE);
+        paint_action_row(dc,A_CLEAR_CACHE,L"Cache",
+            L"Cached page files. Sites reload assets on the next visit.",L"Clear",FALSE);
+        paint_action_row(dc,A_CLEAR_DOWNLOADS,L"Download history",
+            L"Removes the Downloads list. Files on disk are kept.",L"Clear",FALSE);
+        paint_action_row(dc,A_CLEAR_WINDOW,L"Window history",
+            L"Recently closed tabs and this window's history list.",L"Clear",FALSE);
+        paint_action_row(dc,A_ACCOUNTS,L"Passwords & accounts",
+            L"Saved vault entries, WebView2 passwords and site data.",L"Manage",FALSE);
+    } else if(settingsSection==SEC_UPDATES){
+        if(hi<sHeadCount)text(dc,sHead[hi++],L"UPDATES",bodyFont,c.muted,DT_LEFT);
+        paint_action_row(dc,A_UPDATE,L"Check for updates",
+            L"Use the installed Search WV Updater to look for a newer version.",
+            L"Check now",FALSE);
+        paint_info_row(dc,1,L"Current version",SWV_VERSION);
+    } else {
+        static const wchar_t *heads[]={L"SEARCH WV",L"MAINTENANCE"};
+        for(int i=0;i<2;i++,hi++)
+            if(hi<sHeadCount)text(dc,sHead[hi],heads[i],bodyFont,c.muted,DT_LEFT);
+        paint_info_row(dc,0,L"Version",SWV_VERSION);
+        paint_info_row(dc,1,L"Engine",L"Microsoft Edge WebView2 (Evergreen Runtime)");
+        paint_action_row(dc,A_CACHE,L"Clear dependency cache",
+            L"Removes cached WebView2 SDK and aria2 download files.",L"Clear",FALSE);
+        paint_action_row(dc,A_DELETE,L"Delete Search WV",
+            L"Launch the uninstaller for this installation.",L"Uninstall",TRUE);
+    }
 
-    text(dc,hit[A_FOLDER],L"Choose folder",titleFont,c.text,DT_CENTER);
-
-    text(dc,hit[A_RESET],L"Use default folder",
-        bodyFont,hot==A_RESET?c.text:c.muted,DT_CENTER);
-
-    rounded(dc,hit[A_ACCOUNTS],
-        hot==A_ACCOUNTS?c.hover:c.card,c.border,12);
-
-    svg_draw(dc,SVG_SETTINGS,x+S(15),S(523),S(20),c.accent);
-
-    text(dc,R(x+S(45),S(510),w-S(90),S(46)),
-        L"Passwords & accounts",titleFont,c.text,DT_LEFT);
-
-    svg_draw(dc,SVG_FORWARD,x+w-S(35),S(523),S(20),c.muted);
-
-    option(dc,A_SWV_EXPERIMENTS,SVG_SETTINGS,
-            L"Experiments",(swvMode&1)!=0);
-
-    option(dc,A_SWV_GAME,SVG_SYSTEM,
-            L"Minecraft",(swvMode&2)!=0);
-
-    option(dc,A_SWV_SCROLL,SVG_FORWARD,
-            L"Smooth scroll",(swvMode&4)!=0);
-
-    text(dc,R(x,S(611),w,S(24)),
-        L"Restart Search WV to apply WebView2 performance changes.",
-        bodyFont,c.muted,DT_LEFT);
-
-    rounded(dc,hit[A_UPDATE],hot==A_UPDATE?c.hover:c.card,c.border,12);
-    svg_draw(dc,SVG_RELOAD,x+S(15),S(623),S(20),c.accent);
-    text(dc,R(x+S(45),S(612),w-S(90),S(42)),
-        L"Check for updates",titleFont,c.text,DT_LEFT);
-    svg_draw(dc,SVG_FORWARD,x+w-S(35),S(623),S(20),c.muted);
+    const wchar_t *foot=L"";
+    BOOL accent=FALSE;
+    if(settingsSection==SEC_GENERAL)foot=L"Changes are saved as soon as you make them.";
+    else if(settingsSection==SEC_PERFORMANCE)foot=L"Restart Search WV to apply WebView2 performance changes.";
+    else if(settingsSection==SEC_DOWNLOADS){
+        foot=folder[0]?L"Custom folders are remembered for this Windows user.":
+            L"Files are saved in your Windows Downloads folder by default.";
+    } else if(settingsSection==SEC_DATA){
+        foot=settingsNotice[0]?settingsNotice:
+            L"Nothing is cleared automatically when Search WV closes.";
+        accent=settingsNotice[0]!=0;
+    } else if(settingsSection==SEC_UPDATES)foot=L"The updater is available in installed builds.";
+    else foot=L"An original native Win32 browser shell powered by the installed WebView2 Runtime.";
+    if(foot[0]&&RectVisible(dc,&sFoot))
+        text(dc,sFoot,foot,bodyFont,accent?c.accent:c.muted,DT_LEFT);
 }
 
 static void paint_tabs(HDC dc) {
@@ -908,13 +1126,29 @@ static void paint(HWND hwnd, HDC dc) {
         label.left += S(37);
         text(dc,label,L"Settings",bodyFont,c.muted,DT_LEFT);
         if(paintContent){
-            int saved=SaveDC(dc);
-            IntersectClipRect(dc,0,S(86),r.right,r.bottom);
-            SetViewportOrgEx(dc,0,-scrollSettings,NULL);
-            if(historyPage)paint_history(dc);else paint_settings(dc);RestoreDC(dc,saved);
+            if(historyPage){
+                int saved=SaveDC(dc);
+                IntersectClipRect(dc,0,S(86),r.right,r.bottom);
+                SetViewportOrgEx(dc,0,-scrollSettings,NULL);
+                paint_history(dc);
+                RestoreDC(dc,saved);
+            } else {
+                paint_settings_sidebar(dc);
+                int saved=SaveDC(dc);
+                IntersectClipRect(dc,settingsContentLeft-S(6),S(86),r.right-S(12),r.bottom);
+                SetViewportOrgEx(dc,0,-scrollSettings,NULL);
+                paint_settings(dc);
+                RestoreDC(dc,saved);
+            }
             if(scrollMax){
                 int height=r.bottom-S(86),thumb=MulDiv(height,height,height+scrollMax);
-                fill(dc,R(r.right-S(8),S(86)+MulDiv(scrollSettings,height-thumb,scrollMax),S(4),thumb),c.accent);
+                int left=r.right-S(8);
+                if(!historyPage){
+                    int sw=r.right-S(48);if(sw>S(980))sw=S(980);
+                    int sx=(r.right-sw)/2;
+                    left=sx+sw+S(6);
+                }
+                fill(dc,R(left,S(86)+MulDiv(scrollSettings,height-thumb,scrollMax),S(4),thumb),c.accent);
             }
         }
     } else if(paintContent&&tabs[activeTab].blank) {
@@ -1036,8 +1270,8 @@ static void toggle_history(BOOL on) {
     if(full)toggle_full();
     settings=on;
     historyPage=on;
-    performancePage=FALSE;
     scrollSettings=0;
+    settingsNotice[0]=0;
     hot=A_NONE;
     layout();
     if(on)SetFocus(window);else view_focus();
@@ -1055,10 +1289,9 @@ static void toggle_settings(BOOL on) {
         if(findBox)ShowWindow(findBox,SW_HIDE);
     }
     settings = on;
-    performancePage=FALSE;
+    settingsNotice[0]=0;
     hot = A_NONE;
     layout();
-
 
     if (!on) view_focus();
     else SetFocus(window);
@@ -1249,6 +1482,33 @@ void browser_open(const wchar_t *url){
     if(!id)return;
     view_new_tab(id,L"about:blank");open_page(url);view_focus();
 }
+static void settings_data_done(int kind,BOOL ok){
+    if(!ok){
+        wcscpy_s(settingsNotice,128,kind==SWV_CLEAR_HISTORY?L"Could not clear browsing history.":
+            kind==SWV_CLEAR_SITES?L"Could not clear cookies and site data.":
+            kind==SWV_CLEAR_CACHE?L"Could not clear the cache.":
+            kind==SWV_CLEAR_DOWNLOAD_HISTORY?L"Could not clear download history.":
+            L"Could not clear data.");
+    } else {
+        wcscpy_s(settingsNotice,128,kind==SWV_CLEAR_HISTORY?L"Browsing history cleared.":
+            kind==SWV_CLEAR_SITES?L"Cookies and site data cleared.":
+            kind==SWV_CLEAR_CACHE?L"Cache cleared.":
+            kind==SWV_CLEAR_DOWNLOAD_HISTORY?L"Download history cleared.":
+            kind==SWV_CLEAR_PASSWORDS?L"Saved passwords cleared.":
+            L"Selected data cleared.");
+    }
+    if(window)InvalidateRect(window,NULL,FALSE);
+}
+static void settings_section(int section){
+    if(section<0||section>=SEC_COUNT)return;
+    settingsSection=section;
+    scrollSettings=0;
+    settingsNotice[0]=0;
+    hot=A_NONE;
+    layout();
+    if(perf_page())swv_perf_poll(TRUE);
+    InvalidateRect(window,NULL,FALSE);
+}
 static void action(int a) {
     if(a>=A_LINK0&&a<=A_LINK5){
         wchar_t target[8192];
@@ -1277,16 +1537,16 @@ static void action(int a) {
         ClientToScreen(window,&pt);view_menu(a,pt);return;
     }
 
-    if(settings&&performancePage&&a==A_ADAPTIVE) {
+    if(settings && !historyPage && a>=A_NAV_GENERAL && a<=A_NAV_ABOUT) {
+        settings_section(a-A_NAV_GENERAL);
+        return;
+    }
+    if(perf_page() && a==A_ADAPTIVE) {
         swv_perf_toggle();
         hot=A_NONE;
-        layout();
         InvalidateRect(window,NULL,FALSE);
         return;
     }
-
-    if(a==A_PERF)
-        swv_perf_poll(TRUE);
     if(settings &&
        a>=A_SWV_EXPERIMENTS &&
        a<=A_SWV_SCROLL) {
@@ -1301,14 +1561,7 @@ static void action(int a) {
         InvalidateRect(window,NULL,FALSE);
         return;
     }
-    if(settings && a==A_PERF) {
-        scrollSettings=0;performancePage=!performancePage;
-        hot=A_NONE;
-        layout();
-        InvalidateRect(window,NULL,FALSE);
-        return;
-    }
-    if(settings && performancePage && a>=A_P0 && a<A_P0+(experimental?P_COUNT:P_LIMIT)) {
+    if(perf_page() && a>=A_P0 && a<A_P0+(experimental?P_COUNT:P_LIMIT)) {
         int i=a-A_P0;
         tuning[i]=(tuning[i]+1)%choices[i];
         save_preferences();
@@ -1352,6 +1605,65 @@ static void action(int a) {
         if(privateWindow){PostMessageW(window,SWV_NOTICE,2,0);break;}
         accounts_open(window,is_dark());
         break;
+
+    case A_CACHE:
+        if(swvp_dialog(window,L"Remove cached WebView2 SDK and aria2 downloads?",L"Search WV",MB_YESNO|MB_ICONQUESTION)==IDYES){
+            swv_clear_dependency_cache();
+            wcscpy_s(settingsNotice,128,L"Dependency cache cleared.");
+            InvalidateRect(window,NULL,FALSE);
+        }
+        break;
+
+    case A_CLEAR_HISTORY:
+        if(swvp_dialog(window,L"Clear Search WV and WebView2 browsing history?",L"Search WV",MB_YESNO|MB_DEFBUTTON2)==IDYES){
+            historyCount=0;
+            history_save();
+            wcscpy_s(settingsNotice,128,L"Clearing browsing history...");
+            InvalidateRect(window,NULL,FALSE);
+            view_clear_saved_data(SWV_CLEAR_HISTORY,NULL,NULL);
+        }
+        break;
+
+    case A_CLEAR_SITES:
+        if(swvp_dialog(window,L"Clear all website cookies and site data? This may sign you out of every website.",L"Search WV",MB_YESNO|MB_DEFBUTTON2)==IDYES){
+            wcscpy_s(settingsNotice,128,L"Clearing cookies and site data...");
+            InvalidateRect(window,NULL,FALSE);
+            view_clear_saved_data(SWV_CLEAR_SITES,NULL,NULL);
+        }
+        break;
+
+    case A_CLEAR_CACHE:
+        if(swvp_dialog(window,L"Clear the WebView2 disk cache? Open pages will reload their assets.",L"Search WV",MB_YESNO)==IDYES){
+            wcscpy_s(settingsNotice,128,L"Clearing cache...");
+            InvalidateRect(window,NULL,FALSE);
+            view_clear_saved_data(SWV_CLEAR_CACHE,NULL,NULL);
+        }
+        break;
+
+    case A_CLEAR_DOWNLOADS:
+        if(swvp_dialog(window,L"Clear the download history? Files on disk are kept.",L"Search WV",MB_YESNO|MB_DEFBUTTON2)==IDYES){
+            swvd_clear_history();
+            wcscpy_s(settingsNotice,128,L"Clearing download history...");
+            InvalidateRect(window,NULL,FALSE);
+            view_clear_saved_data(SWV_CLEAR_DOWNLOAD_HISTORY,NULL,NULL);
+        }
+        break;
+
+    case A_CLEAR_WINDOW:
+        view_clear_window_history();
+        wcscpy_s(settingsNotice,128,L"Window history cleared.");
+        InvalidateRect(window,NULL,FALSE);
+        break;
+
+    case A_DELETE: {
+        wchar_t module[MAX_PATH]={0},*slash=NULL;
+        GetModuleFileNameW(NULL,module,MAX_PATH);slash=wcsrchr(module,L'\\');if(slash)*slash=0;
+        wchar_t deleter[MAX_PATH];swprintf_s(deleter,MAX_PATH,L"%ls\\Search WV Deletion.exe",module);
+        if(GetFileAttributesW(deleter)==INVALID_FILE_ATTRIBUTES)
+            swvp_dialog(window,L"The deletion executable is available in installed builds.",L"Search WV",MB_OK|MB_ICONINFORMATION);
+        else ShellExecuteW(window,L"open",deleter,L"/uninstall",module,SW_SHOWNORMAL);
+        break;
+    }
 
     case A_UPDATE: {
         wchar_t module[MAX_PATH]={0}, *slash=NULL;
@@ -1474,7 +1786,8 @@ static int hit_test(POINT p) {
         if(PtInRect(&tabCloseRect[i],p))return TAB_CLOSE+i;
         if(PtInRect(&tabRect[i],p))return TAB_PICK+i;
     }
-    if(settings&&p.y>=S(86)){p.y+=scrollSettings;}
+    if(settings&&p.y>=S(86)&&(historyPage||p.x>=settingsContentLeft))
+        p.y+=scrollSettings;
     for(int i=1;i<A_COUNT;++i)
         if(PtInRect(&hit[i],p)) return i;
 
@@ -1499,6 +1812,11 @@ static LRESULT CALLBACK address_proc(
     }
 
     if(msg==WM_CHAR && wp==VK_RETURN) return 0;
+
+    if(msg==WM_KEYDOWN && wp=='A' && (GetKeyState(VK_CONTROL)&0x8000)) {
+        SendMessageW(hwnd,EM_SETSEL,0,-1);
+        return 0;
+    }
 
     return DefSubclassProc(hwnd,msg,wp,lp);
 }
@@ -1682,13 +2000,13 @@ static LRESULT CALLBACK tab_switcher_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
             DestroyWindow(w);return 0;
         }
         if(wp==VK_DOWN||wp==VK_UP){
-            if(switchCount){switchSelected=(switchSelected+(wp==VK_DOWN?1:-1)+switchCount)%switchCount;if(switchSelected<switchOffset)switchOffset=switchSelected;if(switchSelected>=switchOffset+5)switchOffset=switchSelected-4;InvalidateRect(w,NULL,FALSE);}return 0;
+            if(switchCount){switchSelected=(switchSelected+(wp==VK_DOWN?1:-1)+switchCount)%switchCount;if(switchSelected<switchOffset)switchOffset=switchSelected;if(switchSelected>=switchOffset+5)switchOffset=switchSelected-4;InvalidateRect(w,&panel,FALSE);}return 0;
         }
         break;
     case WM_CHAR:
         if(wp==VK_BACK) {if(switchQuery[0])switchQuery[wcslen(switchQuery)-1]=0;}
         else if(wp>=32 && wcslen(switchQuery)<255) {size_t n=wcslen(switchQuery);switchQuery[n]=(wchar_t)wp;switchQuery[n+1]=0;}
-        switchFilterError: switch_filter();switchOffset=0;switchSelected=0;InvalidateRect(w,NULL,FALSE);return 0;
+        switchFilterError: switch_filter();switchOffset=0;switchSelected=0;InvalidateRect(w,&panel,FALSE);return 0;
     case WM_ACTIVATE:
         if(LOWORD(wp)==WA_INACTIVE){DestroyWindow(w);}
         return 0;
@@ -1875,6 +2193,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_ACTIVATE:
         if(LOWORD(wp)!=WA_INACTIVE&&window){view_refresh_quick();layout();InvalidateRect(hwnd,NULL,FALSE);}
         view_activation(LOWORD(wp)!=WA_INACTIVE);
+        swv_perf_poll(perf_page());
         break;
     case WM_SIZE:
         if(wp==SIZE_MINIMIZED){view_visible(FALSE);return 0;}
@@ -1909,8 +2228,23 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
 
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC dc=BeginPaint(hwnd,&ps);
-        paint(hwnd,dc);
+        HDC target=BeginPaint(hwnd,&ps);
+        RECT client;GetClientRect(hwnd,&client);
+        int width=client.right-client.left,height=client.bottom-client.top;
+        HDC dc=CreateCompatibleDC(target);
+        HBITMAP bitmap=dc?CreateCompatibleBitmap(target,width,height):NULL;
+        HGDIOBJ old=dc&&bitmap?SelectObject(dc,bitmap):NULL;
+        if(dc&&bitmap&&old){
+            paint(hwnd,dc);
+            BitBlt(target,ps.rcPaint.left,ps.rcPaint.top,
+                ps.rcPaint.right-ps.rcPaint.left,ps.rcPaint.bottom-ps.rcPaint.top,
+                dc,ps.rcPaint.left,ps.rcPaint.top,SRCCOPY);
+            SelectObject(dc,old);
+        }else if(dc){
+            paint(hwnd,target);
+        }
+        if(bitmap)DeleteObject(bitmap);
+        if(dc)DeleteDC(dc);
         EndPaint(hwnd,&ps);
         return 0;
     }
@@ -1921,7 +2255,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             scrollSettings+=wp==VK_UP||wp==VK_PRIOR?-delta:delta;
             if(scrollSettings>scrollMax)scrollSettings=scrollMax;
             if(scrollSettings<0)scrollSettings=0;
-            InvalidateRect(hwnd,NULL,FALSE);return 0;
+            InvalidateRect(hwnd,&panel,FALSE);return 0;
         }
         break;
     case WM_MOUSEWHEEL:
@@ -1929,7 +2263,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             scrollSettings-=MulDiv(GET_WHEEL_DELTA_WPARAM(wp),S(75),WHEEL_DELTA);
             if(scrollSettings<0)scrollSettings=0;
             if(scrollSettings>scrollMax)scrollSettings=scrollMax;
-            hot=A_NONE;InvalidateRect(hwnd,NULL,FALSE);return 0;
+            hot=A_NONE;InvalidateRect(hwnd,&panel,FALSE);return 0;
         }
         break;
     case WM_MOUSEMOVE: {
@@ -2083,6 +2417,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
 
     case SWV_RECOVER:view_recover((int)wp,(int)lp);return 0;
     case SWV_FINALIZE:view_finish_close();return 0;
+    case SWV_DATA_DONE:settings_data_done((int)wp,(int)lp!=0);return 0;
     case SWV_NOTICE:
         if(wp==5){swvp_dialog(hwnd,L"Permission updated. Reload the site to apply.",L"Search WV",MB_ICONINFORMATION);return 0;}
         swvp_dialog(hwnd,wp==1?L"128 tabs open. Close a tab or use Ctrl+N.":
@@ -2094,10 +2429,12 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_TIMER:
         if(wp==SWV_CLEAN_WAIT){view_maintenance();return 0;}
         if(wp==SWV_ADAPTIVE_TIMER) {
-            BOOL dashboard=settings&&performancePage;
+            BOOL dashboard=perf_page();
 
             swv_perf_poll(dashboard);
 
+            UINT interval=dashboard?2000:5000;
+            SetTimer(hwnd,SWV_ADAPTIVE_TIMER,interval,NULL);
             if(dashboard&&!IsIconic(hwnd))
                 InvalidateRect(hwnd,NULL,FALSE);
 
@@ -2196,7 +2533,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
         DWORD gaming[P_COUNT]={0};
 
         gaming[P_START]=0;
-        gaming[P_IDLE]=1;
+        gaming[P_IDLE]=2;
         gaming[P_KEEP]=0;
         gaming[P_MEMORY]=1;
         gaming[P_LIMIT]=1;
@@ -2214,7 +2551,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR cmd,int show) {
     }
     swv_perf_init();
 
-    SetTimer(hwnd,SWV_ADAPTIVE_TIMER,(swvMode&2)?2000:5000,NULL);
+    SetTimer(hwnd,SWV_ADAPTIVE_TIMER,5000,NULL);
 
     if(restoreCount>0) {
         if(!view_create(hwnd,restoreURL[0]))

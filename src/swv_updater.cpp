@@ -34,6 +34,14 @@ static bool urlParts(const wchar_t* url,wchar_t* host,DWORD hostChars,wchar_t* p
     scheme=u.nScheme; return u.nScheme==INTERNET_SCHEME_HTTP||u.nScheme==INTERNET_SCHEME_HTTPS;
 }
 
+static bool allowedDownloadHost(const wchar_t* host,const wchar_t* allowedHost){
+    if(!allowedHost||!allowedHost[0]||_wcsicmp(host,allowedHost)==0)return true;
+    if(_wcsicmp(allowedHost,L"github.com")==0&&
+       (!_wcsicmp(host,L"release-assets.githubusercontent.com")||
+        !_wcsicmp(host,L"objects.githubusercontent.com")))return true;
+    return false;
+}
+
 static bool downloadUrl(const wchar_t* url,const wchar_t* allowedHost,std::vector<BYTE>& out){
     out.clear();
     std::wstring current=url;
@@ -42,7 +50,7 @@ static bool downloadUrl(const wchar_t* url,const wchar_t* allowedHost,std::vecto
     for(int redirect=0;redirect<6;redirect++){
         if(!urlParts(current.c_str(),host,256,path,4096,scheme)||scheme!=INTERNET_SCHEME_HTTPS)return false;
         std::wstring hostLower(host); _wcslwr_s(hostLower.data(),hostLower.size()+1);
-        if(allowedHost&&allowedHost[0]&&_wcsicmp(host,allowedHost)!=0)return false;
+        if(!allowedDownloadHost(host,allowedHost))return false;
 
         HINTERNET session=WinHttpOpen(L"SearchWV-Updater/1.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,NULL,NULL,0); if(!session)return false;
         HINTERNET connect=WinHttpConnect(session,host,INTERNET_DEFAULT_HTTPS_PORT,0); if(!connect){WinHttpCloseHandle(session);return false;}
@@ -64,6 +72,49 @@ static bool downloadUrl(const wchar_t* url,const wchar_t* allowedHost,std::vecto
 
         for(;;){DWORD available=0;if(!WinHttpQueryDataAvailable(request,&available)||available==0)break;std::vector<BYTE> chunk(available);DWORD read=0;if(!WinHttpReadData(request,chunk.data(),available,&read)||read==0)break;out.insert(out.end(),chunk.begin(),chunk.begin()+read);}
         WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session);return !out.empty();
+    }
+    return false;
+}
+
+// Stream large update archives directly to disk. This keeps peak updater memory
+// bounded to one reusable read buffer instead of the full package size.
+static bool downloadUrlToFile(const wchar_t* url,const wchar_t* allowedHost,const wchar_t* destination){
+    std::wstring current=url;
+    wchar_t host[256]={},path[4096]={};INTERNET_SCHEME scheme=(INTERNET_SCHEME)0;
+    for(int redirect=0;redirect<6;redirect++){
+        if(!urlParts(current.c_str(),host,256,path,4096,scheme)||scheme!=INTERNET_SCHEME_HTTPS)return false;
+        if(!allowedDownloadHost(host,allowedHost))return false;
+        HINTERNET session=WinHttpOpen(L"SearchWV-Updater/1.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,NULL,NULL,0);
+        if(!session)return false;
+        HINTERNET connect=WinHttpConnect(session,host,INTERNET_DEFAULT_HTTPS_PORT,0);
+        HINTERNET request=connect?WinHttpOpenRequest(connect,L"GET",path,NULL,NULL,NULL,WINHTTP_FLAG_SECURE):NULL;
+        if(!request){if(connect)WinHttpCloseHandle(connect);WinHttpCloseHandle(session);return false;}
+        DWORD disable=WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(request,WINHTTP_OPTION_DISABLE_FEATURE,&disable,sizeof(disable));
+        bool sent=WinHttpSendRequest(request,NULL,0,NULL,0,0,0)&&WinHttpReceiveResponse(request,NULL);
+        DWORD status=0,size=sizeof(status);
+        bool gotStatus=sent&&WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,NULL,&status,&size,NULL);
+        if(!gotStatus){WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session);return false;}
+        if(status>=300&&status<400){
+            wchar_t location[4096]={};DWORD locationSize=sizeof(location);
+            bool got=WinHttpQueryHeaders(request,WINHTTP_QUERY_LOCATION,NULL,location,&locationSize,NULL)&&location[0];
+            WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session);
+            if(!got)return false;current=location;continue;
+        }
+        if(status!=200){WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session);return false;}
+        HANDLE file=CreateFileW(destination,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_TEMPORARY,NULL);
+        if(file==INVALID_HANDLE_VALUE){WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session);return false;}
+        std::vector<BYTE> buffer(1024*1024);bool ok=true;DWORD total=0;
+        for(;;){DWORD available=0;if(!WinHttpQueryDataAvailable(request,&available)){ok=false;break;}if(!available)break;
+            while(available){DWORD want=available>(DWORD)buffer.size()?(DWORD)buffer.size():available;DWORD read=0;
+                if(!WinHttpReadData(request,buffer.data(),want,&read)||!read){ok=false;break;}
+                DWORD offset=0;while(offset<read){DWORD written=0;if(!WriteFile(file,buffer.data()+offset,read-offset,&written,NULL)||!written){ok=false;break;}offset+=written;}
+                if(!ok)break;total+=read;available-=read;
+            }
+            if(!ok)break;
+        }
+        FlushFileBuffers(file);CloseHandle(file);WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session);
+        if(!ok||!total){DeleteFileW(destination);return false;}return true;
     }
     return false;
 }
@@ -149,29 +200,31 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 
     wchar_t prompt[512];swprintf_s(prompt,L"Update Search WV to version %ls?",version.c_str());if(MessageBoxW(NULL,prompt,L"Search WV Updater",MB_YESNO|MB_ICONQUESTION)!=IDYES)return 0;
 
-    bytes.clear();if(!downloadUrl(package.c_str(),packageAllowed,bytes)){MessageBoxW(NULL,L"Could not securely download the update package.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
-
-    wchar_t temp[MAX_PATH],zip[MAX_PATH],extract[MAX_PATH];GetTempPathW(MAX_PATH,temp);swprintf_s(zip,L"%lsSearchWV-%ls.zip",temp,version.c_str());swprintf_s(extract,L"%lsSearchWV-update-%ls",temp,version.c_str());
-    HANDLE file=CreateFileW(zip,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);if(file==INVALID_HANDLE_VALUE)return 1;DWORD written=0;WriteFile(file,bytes.data(),(DWORD)bytes.size(),&written,NULL);CloseHandle(file);
+    wchar_t temp[MAX_PATH],zip[MAX_PATH],extract[MAX_PATH];GetTempPathW(MAX_PATH,temp);swprintf_s(zip,L"%lsSearchWV-%ls-%lu.zip",temp,version.c_str(),GetCurrentProcessId());swprintf_s(extract,L"%lsSearchWV-update-%ls-%lu",temp,version.c_str(),GetCurrentProcessId());
+    if(!downloadUrlToFile(package.c_str(),packageAllowed,zip)){DeleteFileW(zip);MessageBoxW(NULL,L"Could not securely download the update package.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
 
     std::wstring actualSha;if(!sha256Hex(zip,actualSha)||_wcsicmp(actualSha.c_str(),packageShaField.c_str())!=0){DeleteFileW(zip);MessageBoxW(NULL,L"Package hash verification failed. The update was rejected.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
 
     removeTree(extract);wchar_t powershellArgs[2048];swprintf_s(powershellArgs,L"-NoProfile -ExecutionPolicy Bypass -Command \"Remove-Item -LiteralPath '%ls' -Recurse -Force -ErrorAction SilentlyContinue; Expand-Archive -LiteralPath '%ls' -DestinationPath '%ls' -Force\"",extract,zip,extract);wchar_t psCmd[2200];swprintf_s(psCmd,L"powershell.exe %ls",powershellArgs);STARTUPINFOW si={sizeof(si)};PROCESS_INFORMATION process={};if(!CreateProcessW(NULL,psCmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&process)){DeleteFileW(zip);MessageBoxW(NULL,L"Could not start secure package extraction.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}WaitForSingleObject(process.hProcess,30000);DWORD extractCode=1;GetExitCodeProcess(process.hProcess,&extractCode);CloseHandle(process.hThread);CloseHandle(process.hProcess);DeleteFileW(zip);if(extractCode!=0){removeTree(extract);MessageBoxW(NULL,L"Package extraction failed. The update was rejected.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
 
-    wchar_t exe[MAX_PATH];swprintf_s(exe,L"%ls\\Search WV.exe",extract);wchar_t updater[MAX_PATH];swprintf_s(updater,L"%ls\\Search WV Updater.exe",extract);wchar_t setup[MAX_PATH];swprintf_s(setup,L"%ls\\Search WV Setup.exe",extract);
-    std::wstring exeThumb,updaterThumb,setupThumb;
+    wchar_t exe[MAX_PATH];swprintf_s(exe,L"%ls\\Search WV.exe",extract);wchar_t updater[MAX_PATH];swprintf_s(updater,L"%ls\\Search WV Updater.exe",extract);wchar_t setup[MAX_PATH];swprintf_s(setup,L"%ls\\Search WV Setup.exe",extract);wchar_t deletion[MAX_PATH];swprintf_s(deletion,L"%ls\\Search WV Deletion.exe",extract);
+    std::wstring exeThumb,updaterThumb,setupThumb,deletionThumb;
     if(GetFileAttributesW(exe)==INVALID_FILE_ATTRIBUTES||!verifyAuthenticode(exe)||!authenticodeThumbprint(exe,exeThumb)||
        !verifyAuthenticode(updater)||!authenticodeThumbprint(updater,updaterThumb)||
        !verifyAuthenticode(setup)||!authenticodeThumbprint(setup,setupThumb)||
+       !verifyAuthenticode(deletion)||!authenticodeThumbprint(deletion,deletionThumb)||
        _wcsicmp(exeThumb.c_str(),publisherField.c_str())!=0||
        _wcsicmp(updaterThumb.c_str(),publisherField.c_str())!=0||
-       _wcsicmp(setupThumb.c_str(),publisherField.c_str())!=0){removeTree(extract);MessageBoxW(NULL,L"Authenticode publisher verification failed. The update was rejected.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
+       _wcsicmp(setupThumb.c_str(),publisherField.c_str())!=0||
+       _wcsicmp(deletionThumb.c_str(),publisherField.c_str())!=0){removeTree(extract);MessageBoxW(NULL,L"Authenticode publisher verification failed. The update was rejected.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
 
     if(waitPid){HANDLE old=OpenProcess(SYNCHRONIZE,FALSE,waitPid);if(old){WaitForSingleObject(old,10000);CloseHandle(old);} }
 
     wchar_t local[MAX_PATH],install[MAX_PATH],backup[MAX_PATH];SHGetFolderPathW(NULL,CSIDL_LOCAL_APPDATA,NULL,0,local);swprintf_s(install,L"%ls\\Programs\\Search WV",local);swprintf_s(backup,L"%ls\\Programs\\Search WV.backup",local);removeTree(backup);
     if(!MoveFileW(install,backup)){removeTree(extract);MessageBoxW(NULL,L"Could not prepare the installed copy for update.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
-    if(!copyTree(extract,install)){removeTree(install);MoveFileW(backup,install);removeTree(extract);MessageBoxW(NULL,L"Could not install the update. The previous version was restored.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
+    // Prefer a same-volume directory rename (near-instant and low-I/O); fall
+    // back to a checked recursive copy when the temp and install volumes differ.
+    if(!MoveFileW(extract,install)&&!copyTree(extract,install)){removeTree(install);MoveFileW(backup,install);removeTree(extract);MessageBoxW(NULL,L"Could not install the update. The previous version was restored.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}
 
     setRegistryVersion(version.c_str());swprintf_s(exe,L"%ls\\Search WV.exe",install);
     STARTUPINFOW appStart={sizeof(appStart)};PROCESS_INFORMATION appProcess={};if(!CreateProcessW(exe,NULL,NULL,NULL,FALSE,0,NULL,install,&appStart,&appProcess)){removeTree(install);MoveFileW(backup,install);removeTree(extract);MessageBoxW(NULL,L"The updated browser could not start. The previous version was restored.",L"Search WV Updater",MB_OK|MB_ICONERROR);return 1;}

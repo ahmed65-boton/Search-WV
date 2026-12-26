@@ -31,8 +31,10 @@ static bool setString(HKEY root,const wchar_t* sub,const wchar_t* name,const wch
 }
 static bool findPackage(){
     GetModuleFileNameW(NULL,packageDir,MAX_PATH);wchar_t*p=wcsrchr(packageDir,L'\\');if(p)*p=0;
-    wchar_t exe[MAX_PATH];swprintf_s(exe,L"%ls\\Search WV.exe",packageDir);
-    return GetFileAttributesW(exe)!=INVALID_FILE_ATTRIBUTES;
+    const wchar_t* required[]={L"Search WV.exe",L"Search WV Updater.exe",L"Search WV Deletion.exe",L"aria2c.exe"};
+    wchar_t file[MAX_PATH];
+    for(const wchar_t* name:required){swprintf_s(file,L"%ls\\%ls",packageDir,name);if(GetFileAttributesW(file)==INVALID_FILE_ATTRIBUTES)return false;}
+    return true;
 }
 static bool install(){
     wchar_t local[MAX_PATH];if(!SUCCEEDED(SHGetFolderPathW(NULL,CSIDL_LOCAL_APPDATA,NULL,0,local)))return false;
@@ -46,7 +48,7 @@ static bool install(){
     setString(HKEY_CURRENT_USER,L"Software\\Search WV",L"UpdateManifestUrl",manifestUrl);
 
     HKEY k; if(RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SearchWV",0,NULL,0,KEY_SET_VALUE,NULL,&k,NULL)==ERROR_SUCCESS){
-        wchar_t uninstall[MAX_PATH];swprintf_s(uninstall,L"\"%ls\\Search WV Setup.exe\" /uninstall",installDir);
+        wchar_t uninstall[MAX_PATH];swprintf_s(uninstall,L"\"%ls\\Search WV Deletion.exe\" /uninstall",installDir);
         #define REGSZ(n,v) RegSetValueExW(k,n,0,REG_SZ,(const BYTE*)(v),(DWORD)((wcslen(v)+1)*sizeof(wchar_t)))
         REGSZ(L"DisplayName",L"Search WV");REGSZ(L"DisplayIcon",icon);REGSZ(L"DisplayVersion",SWV_VERSION);REGSZ(L"Publisher",L"Search WV");REGSZ(L"InstallLocation",installDir);REGSZ(L"UninstallString",uninstall);REGSZ(L"NoModify",L"1");REGSZ(L"NoRepair",L"1");
         DWORD size=(DWORD)(wcslen(uninstall)+1)*2;RegSetValueExW(k,L"UninstallString",0,REG_SZ,(const BYTE*)uninstall,size);RegCloseKey(k);

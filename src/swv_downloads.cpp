@@ -1603,6 +1603,16 @@ void track_web(ICoreWebView2DownloadOperation* raw) {
         InvalidateRect(popup,nullptr,FALSE);
 }
 
+extern "C" void swvd_clear_history(void) {
+    {
+        std::lock_guard<std::mutex> lock(sync);
+        downloads.clear();
+    }
+    save_history();
+    if (popup)
+        InvalidateRect(popup,nullptr,FALSE);
+}
+
 extern "C" void swvd_shutdown(void) {
     InterlockedExchange(&ariaStop,1);
 
